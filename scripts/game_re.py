@@ -1,0 +1,974 @@
+#!/usr/bin/env python3
+"""game-re: Pure, cross-game reverse engineering CLI with dynamic workspace adapters."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import inspect
+import json
+import os
+import sqlite3
+import sys
+from collections import deque
+from contextlib import contextmanager
+from types import SimpleNamespace
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SKILL_ROOT = os.path.dirname(SCRIPT_DIR)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from disasm_tools import (
+    HAS_CAPSTONE,
+    audit_fields_for_functions,
+    disassemble_function,
+    generate_unique_aob,
+)
+from ghidra_bridge import decompile_rvas, find_ghidra_headless, init_ghidra_project
+from pe_engine import PEImage, build_pe_index
+
+
+def find_profile(explicit: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
+    if explicit:
+        p = os.path.abspath(explicit)
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"Profile not found: {p}")
+        with open(p, "r", encoding="utf-8") as f:
+            return os.path.dirname(p), json.load(f)
+
+    cur = os.path.abspath(os.getcwd())
+    while True:
+        cand = os.path.join(cur, "re-profile.json")
+        if os.path.isfile(cand):
+            with open(cand, "r", encoding="utf-8") as f:
+                return cur, json.load(f)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    raise FileNotFoundError(
+        "No re-profile.json found in current directory or ancestors. "
+        "Run `game_re.py init --game-dir <dir>` or pass --profile <path>."
+    )
+
+
+def select_binary(
+    profile: Dict[str, Any], workspace: str, bin_key: Optional[str] = None
+) -> Tuple[str, str]:
+    bins = profile.get("binaries", {})
+    if not bins:
+        raise ValueError("No binaries configured in re-profile.json")
+    if bin_key:
+        if bin_key not in bins:
+            raise ValueError(f"Unknown binary '{bin_key}'. Available: {list(bins.keys())}")
+        key = bin_key
+    else:
+        key = next((k for k, v in bins.items() if v.get("default")), next(iter(bins)))
+    raw_path = bins[key]["path"]
+    full = raw_path if os.path.isabs(raw_path) else os.path.join(workspace, raw_path)
+    return key, os.path.abspath(full)
+
+
+def get_cache_dir(profile: Dict[str, Any], workspace: str) -> str:
+    raw = profile.get("cache_dir", ".re-cache")
+    return raw if os.path.isabs(raw) else os.path.join(workspace, raw)
+
+
+def get_db_path(cache_dir: str, bin_key: str) -> str:
+    return os.path.join(cache_dir, f"{bin_key}.sqlite")
+
+
+def open_db(db_path: str) -> sqlite3.Connection:
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError(f"Index not built yet: {db_path}\nRun: game_re.py index")
+    return sqlite3.connect(db_path)
+
+
+@contextmanager
+def _open_session(
+    args: argparse.Namespace,
+) -> Iterator[Tuple[str, Dict[str, Any], str, str, sqlite3.Connection]]:
+    ws, prof = find_profile(args.profile)
+    bin_key, bin_path = select_binary(prof, ws, args.binary)
+    conn = open_db(get_db_path(get_cache_dir(prof, ws), bin_key))
+    try:
+        yield ws, prof, bin_key, bin_path, conn
+    finally:
+        conn.close()
+
+
+def get_image_base(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT value FROM meta WHERE key='image_base'").fetchone()
+    return int(row[0]) if row else 0
+
+
+def _has_table(conn: sqlite3.Connection, table: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        is not None
+    )
+
+
+def resolve_rva(conn: sqlite3.Connection, token: str) -> int:
+    """Resolve VA ('0x182B0060F'), RVA ('0x2B0060F'), or adapter ID ('id:123' / '123') to RVA."""
+    s = token.strip()
+    img_base = get_image_base(conn)
+    has_al = _has_table(conn, "address_lib")
+
+    if s.lower().startswith("id:"):
+        if not has_al:
+            raise ValueError("No address_lib table indexed; load an address-library workspace adapter first")
+        aid = int(s[3:])
+        row = conn.execute(
+            "SELECT rva FROM address_lib WHERE id = ? AND rva IS NOT NULL LIMIT 1",
+            (aid,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"Symbol ID {aid} not found or has no RVA")
+        return int(row[0])
+
+    if s.lower().startswith("0x"):
+        v = int(s, 16)
+        return v - img_base if img_base and v >= img_base else v
+
+    if s.isdigit() and has_al:
+        row = conn.execute(
+            "SELECT rva FROM address_lib WHERE id = ? AND rva IS NOT NULL LIMIT 1",
+            (int(s),),
+        ).fetchone()
+        if row:
+            return int(row[0])
+
+    v = int(s, 16)
+    return v - img_base if img_base and v >= img_base else v
+
+
+def fmt_func_tag(conn: sqlite3.Connection, rva: int) -> str:
+    fn = conn.execute("SELECT name, size FROM functions WHERE begin_rva = ?", (rva,)).fetchone()
+    al = (
+        conn.execute("SELECT id, name FROM address_lib WHERE rva = ? LIMIT 1", (rva,)).fetchone()
+        if _has_table(conn, "address_lib")
+        else None
+    )
+    parts = [f"0x{rva:X}"]
+    if al:
+        parts.append(f"ID:{al[0]}")
+        if al[1]:
+            parts.append(al[1])
+    if fn and fn[0]:
+        parts.append(fn[0])
+    if fn and fn[1]:
+        parts.append(f"({fn[1]}B)")
+    return "  ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Dynamic plugin adapter discovery (zero game-specific code in core repo)
+# ---------------------------------------------------------------------------
+
+
+def _adapter_search_dirs(workspace: Optional[str]) -> List[Tuple[str, str]]:
+    dirs: List[Tuple[str, str]] = []
+    if workspace:
+        ws_dir = os.path.join(workspace, ".re-adapters")
+        if os.path.isdir(ws_dir):
+            dirs.append(("workspace", ws_dir))
+    local_dir = os.path.join(SKILL_ROOT, "local_adapters")
+    if os.path.isdir(local_dir):
+        dirs.append(("local", local_dir))
+    return dirs
+
+
+def discover_adapters(
+    workspace: Optional[str] = None,
+) -> List[Tuple[str, str, str, Any, Dict[str, Any]]]:
+    """Load adapter plugins from `<workspace>/.re-adapters/` and `<skill>/local_adapters/`."""
+    found: List[Tuple[str, str, str, Any, Dict[str, Any]]] = []
+    seen_names: Set[str] = set()
+
+    for scope, adir in _adapter_search_dirs(workspace):
+        for fn in sorted(os.listdir(adir)):
+            if not fn.endswith(".py") or fn.startswith("_"):
+                continue
+            mod_key = fn[:-3]
+            full_path = os.path.join(adir, fn)
+            mod_name = f"game_re_adapter_{scope}_{mod_key}"
+            try:
+                spec = importlib.util.spec_from_file_location(mod_name, full_path)
+                if not spec or not spec.loader:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+            except Exception as exc:
+                print(f"[adapter] Warning: failed to load {full_path}: {exc}", file=sys.stderr)
+                continue
+            meta = getattr(mod, "ADAPTER_META", None)
+            if isinstance(meta, dict):
+                aname = meta.get("name", mod_key)
+                if aname in seen_names:
+                    continue
+                seen_names.add(aname)
+                found.append((scope, mod_key, full_path, mod, meta))
+    return found
+
+
+def make_adapter_ctx() -> SimpleNamespace:
+    return SimpleNamespace(
+        skill_root=SKILL_ROOT,
+        find_profile=find_profile,
+        select_binary=select_binary,
+        get_cache_dir=get_cache_dir,
+        get_db_path=get_db_path,
+        open_db=open_db,
+        get_image_base=get_image_base,
+        resolve_rva=resolve_rva,
+        fmt_func_tag=fmt_func_tag,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Auto-detection & init
+# ---------------------------------------------------------------------------
+
+_IGNORE_BIN_PREFIXES = (
+    "nvngx_", "libxess", "dxcompiler", "dxil", "amd_fidelityfx",
+    "gfsdk_", "openexr", "fmod", "anselsdk", "crash", "unins",
+    "vc_redist", "d3d", "vulkan", "steam_api", "eossdk", "galaxy",
+    "bink", "physx", "openvr", "sl.", "pros.sdk", "dbghelp",
+    "msvcp", "vcruntime", "ucrtbase", "concrt", "qt5", "qt6",
+)
+
+
+def _detect_game_layout(game_dir: str, workspace: str) -> Dict[str, Any]:
+    gdir = os.path.abspath(game_dir)
+    game_name = os.path.basename(gdir.rstrip("\\/")) or os.path.basename(workspace)
+
+    engine = "native-cpp"
+    primary_key = "Game"
+    primary_path = ""
+    exe_cands: List[Tuple[int, str]] = []
+    dll_cands: List[Tuple[int, str]] = []
+
+    for dirpath, dirnames, filenames in os.walk(gdir):
+        if os.path.relpath(dirpath, gdir).count(os.sep) > 4:
+            dirnames[:] = []
+            continue
+        for fn in filenames:
+            low = fn.lower()
+            full = os.path.join(dirpath, fn)
+            if low == "assembly-csharp.dll":
+                engine, primary_key, primary_path = "unity-mono", "AssemblyCSharp", full
+            elif low == "gameassembly.dll":
+                engine, primary_key, primary_path = "unity-il2cpp", "GameAssembly", full
+            elif low.endswith("-win64-shipping.exe"):
+                engine, primary_key, primary_path = "unreal", os.path.splitext(fn)[0], full
+            elif low.endswith((".exe", ".dll")):
+                if any(low.startswith(p) for p in _IGNORE_BIN_PREFIXES):
+                    continue
+                if any(w in low for w in ("launcher", "redist", "setup")):
+                    continue
+                try:
+                    sz = os.path.getsize(full)
+                except OSError:
+                    continue
+                (exe_cands if low.endswith(".exe") else dll_cands).append((sz, full))
+
+    if not primary_path:
+        exe_cands.sort(reverse=True)
+        dll_cands.sort(reverse=True)
+        if exe_cands and exe_cands[0][0] >= 5 * 1024 * 1024:
+            primary_path = exe_cands[0][1]
+        elif dll_cands:
+            primary_path = dll_cands[0][1]
+        elif exe_cands:
+            primary_path = exe_cands[0][1]
+        if primary_path:
+            primary_key = os.path.splitext(os.path.basename(primary_path))[0]
+
+    sdk_dirs: List[str] = []
+    for dirpath, dirnames, _ in os.walk(workspace):
+        rel = os.path.relpath(dirpath, workspace).replace("\\", "/")
+        if rel.startswith((".re-cache", ".re-adapters", ".git", "build", "dist", "deps/vcpkg")) or rel.count("/") > 3:
+            dirnames[:] = []
+            continue
+        if os.path.basename(dirpath).lower() == "include" and any(
+            d in rel.lower() for d in ("lib", "sdk", "commonlib")
+        ):
+            sdk_dirs.append(rel)
+
+    return {
+        "game": game_name,
+        "engine": engine,
+        "cache_dir": ".re-cache",
+        "kb_dir": "re-kb",
+        "binaries": (
+            {primary_key: {"path": primary_path.replace("\\", "/"), "default": True}}
+            if primary_path
+            else {}
+        ),
+        "sdk_dirs": sdk_dirs,
+        "tools": {"ghidra_dir": ""},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Core subcommand handlers
+# ---------------------------------------------------------------------------
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    ws = os.path.abspath(args.workspace or os.getcwd())
+    game_dir = os.path.abspath(args.game_dir or ws)
+    if not os.path.isdir(game_dir):
+        raise FileNotFoundError(f"Game directory not found: {game_dir}")
+
+    prof = _detect_game_layout(game_dir, ws)
+    prof_path = os.path.join(ws, "re-profile.json")
+
+    print(f"[init] Detected game   : {prof['game']}")
+    print(f"[init] Detected engine : {prof['engine']}")
+    for k, v in prof["binaries"].items():
+        print(f"[init] Primary binary  : [{k}] {v['path']}")
+    if prof["sdk_dirs"]:
+        print(f"[init] SDK dirs        : {', '.join(prof['sdk_dirs'])}")
+
+    if args.dry_run:
+        print("\n[init] Dry-run profile preview:")
+        print(json.dumps(prof, indent=2, ensure_ascii=False))
+        return
+
+    if os.path.isfile(prof_path) and not args.force:
+        print(f"[init] Already exists: {prof_path} (use --force to overwrite)")
+    else:
+        with open(prof_path, "w", encoding="utf-8") as f:
+            json.dump(prof, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        print(f"[init] Wrote {prof_path}")
+
+    kb_dir = os.path.join(ws, prof.get("kb_dir", "re-kb"))
+    os.makedirs(kb_dir, exist_ok=True)
+    overview = os.path.join(kb_dir, "00-engine-overview.md")
+    if not os.path.isfile(overview):
+        first_bin = next(iter(prof["binaries"].values()))["path"] if prof["binaries"] else "TBD"
+        with open(overview, "w", encoding="utf-8") as f:
+            f.write(
+                f"# {prof['game']} Reverse Engineering Knowledge Base\n\n"
+                f"- **Engine**: `{prof['engine']}`\n"
+                f"- **Primary Binary**: `{first_bin}`\n\n"
+                f"## Verified Findings\n"
+                f"*(Append verified vtables, struct offsets, state machines, and pitfalls here.)*\n"
+            )
+        print(f"[init] Initialized {overview}")
+
+    if args.index and prof["binaries"] and prof["engine"] != "unity-mono":
+        cmd_index(argparse.Namespace(profile=prof_path, binary=None, force=False, skip=""))
+
+
+def cmd_adapters(args: argparse.Namespace) -> None:
+    ws, prof = None, None
+    try:
+        ws, prof = find_profile(args.profile)
+    except FileNotFoundError:
+        pass
+
+    adapters = discover_adapters(ws)
+    if not adapters:
+        print("No adapters loaded. Place workspace adapters in <workspace>/.re-adapters/ (see references/adapter-spec.md).")
+        return
+
+    print(f"Loaded {len(adapters)} adapter(s):")
+    for scope, mod_key, full_path, mod, meta in adapters:
+        engines = ", ".join(meta.get("engines", [])) or "*"
+        active_str = ""
+        if prof is not None and ws is not None:
+            matcher = getattr(mod, "matches", None)
+            active_str = " [ACTIVE]" if (callable(matcher) and matcher(prof, ws)) else " [inactive]"
+        hooks = [h for h in ("matches", "on_index", "register_cli") if callable(getattr(mod, h, None))]
+        print(f"  - {meta.get('name', mod_key):<18} [{scope}] engines=[{engines}]{active_str}")
+        print(f"      {meta.get('description', '')}")
+        print(f"      path={full_path}  hooks={','.join(hooks) or 'library'}")
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    ws, prof = find_profile(args.profile)
+    bin_key, bin_path = select_binary(prof, ws, args.binary)
+    db_path = get_db_path(get_cache_dir(prof, ws), bin_key)
+
+    print(f"Skill Root: {SKILL_ROOT}")
+    print(f"Workspace : {ws}")
+    print(f"Game      : {prof.get('game', '?')} (engine={prof.get('engine', '?')})")
+    print(f"Binary    : [{bin_key}] {bin_path} ({'OK' if os.path.isfile(bin_path) else 'MISSING'})")
+    print(f"Capstone  : {'OK' if HAS_CAPSTONE else 'MISSING'}")
+
+    active = [
+        f"{meta.get('name', mod_key)}({scope})"
+        for scope, mod_key, _, mod, meta in discover_adapters(ws)
+        if callable(getattr(mod, "matches", None)) and mod.matches(prof, ws)
+    ]
+    print(f"Adapters  : {', '.join(active) if active else 'none (PE core only)'}")
+
+    ghidra = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
+    print(f"Ghidra    : {ghidra or 'not installed (optional, see references/tools-setup.md)'}")
+
+    if os.path.isfile(db_path):
+        conn = sqlite3.connect(db_path)
+        try:
+            tables = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+                    "AND name NOT IN ('meta', 'sections', 'rtti_bases', 'vtable_entries') ORDER BY name"
+                )
+            ]
+            counts = {tbl: conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0] for tbl in tables}
+        finally:
+            conn.close()
+        print(f"Index DB  : {db_path} ({os.path.getsize(db_path) / (1024*1024):.1f} MB)")
+        print("Stats     : " + ", ".join(f"{k}={v:,}" for k, v in counts.items()))
+    else:
+        print("Index DB  : NOT BUILT (run `game_re.py index`)")
+
+
+def cmd_index(args: argparse.Namespace) -> None:
+    ws, prof = find_profile(args.profile)
+    bin_key, bin_path = select_binary(prof, ws, args.binary)
+    db_path = get_db_path(get_cache_dir(prof, ws), bin_key)
+
+    need_pe = args.force or not os.path.isfile(db_path)
+    if not need_pe:
+        conn = sqlite3.connect(db_path)
+        try:
+            m = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            conn.close()
+        if m.get("binary_path") != bin_path or m.get("file_size") != str(os.path.getsize(bin_path)):
+            need_pe = True
+
+    if need_pe:
+        build_pe_index(bin_path, db_path, verbose=True)
+    else:
+        print(f"[index] PE index up-to-date: {db_path} (use --force to rebuild)")
+
+    skip_set = {s.strip().lower() for s in (args.skip or "").split(",") if s.strip()}
+    for _, mod_key, _, mod, meta in discover_adapters(ws):
+        name = meta.get("name", mod_key)
+        if name.lower() in skip_set or mod_key.lower() in skip_set:
+            continue
+        matcher = getattr(mod, "matches", None)
+        hook = getattr(mod, "on_index", None)
+        if callable(hook) and (not callable(matcher) or matcher(prof, ws)):
+            sig = inspect.signature(hook)
+            kwargs: Dict[str, Any] = {"verbose": True}
+            if "force" in sig.parameters:
+                kwargs["force"] = args.force or need_pe
+            hook(db_path, prof, ws, bin_key, **kwargs)
+
+
+def cmd_class(args: argparse.Namespace) -> None:
+    with _open_session(args) as (_, _, _, _, conn):
+        wrapper_filter = (
+            ""
+            if args.all
+            else "AND c.demangled NOT LIKE 'std::%_Ref_count%' "
+        )
+        rows = conn.execute(
+            "SELECT c.id, c.demangled, COUNT(v.vtable_rva) AS vcnt "
+            "FROM rtti_classes c LEFT JOIN vtables v ON v.class_id = c.id "
+            f"WHERE (c.demangled LIKE ? OR c.mangled LIKE ?) {wrapper_filter}"
+            "GROUP BY c.id ORDER BY vcnt DESC, LENGTH(c.demangled) ASC LIMIT ?",
+            (f"%{args.query}%", f"%{args.query}%", args.limit),
+        ).fetchall()
+        if not rows:
+            print(f"No RTTI classes matching '{args.query}'.")
+            return
+
+        for cid, demangled, vcnt in rows:
+            print(f"\n[Class #{cid}] {demangled}  (vtables={vcnt})")
+            if not args.detail:
+                continue
+            bases = conn.execute(
+                "SELECT base_demangled, mdisp, pdisp, vdisp FROM rtti_bases WHERE class_id = ?",
+                (cid,),
+            ).fetchall()
+            if bases:
+                print("  Inheritance hierarchy:")
+                for bd, mdisp, pdisp, vdisp in bases:
+                    extra = f" (virtual pdisp={pdisp}, vdisp={vdisp})" if pdisp >= 0 else ""
+                    print(f"    +0x{mdisp:04X}  {bd}{extra}")
+            vts = conn.execute(
+                "SELECT vtable_rva, subobject_offset, entry_count FROM vtables "
+                "WHERE class_id = ? ORDER BY subobject_offset ASC",
+                (cid,),
+            ).fetchall()
+            for vt_rva, sub_off, cnt in vts:
+                print(f"  VTable 0x{vt_rva:X}  (subobject +0x{sub_off:X}, {cnt} slots):")
+                slots = conn.execute(
+                    "SELECT slot, func_rva FROM vtable_entries WHERE vtable_rva = ? ORDER BY slot LIMIT 40",
+                    (vt_rva,),
+                ).fetchall()
+                for slot, fn_rva in slots:
+                    print(f"    [{slot:3d}] (+0x{slot*8:03X})  {fmt_func_tag(conn, fn_rva)}")
+                if cnt > 40:
+                    print(f"    ... ({cnt - 40} more slots; run `game_re.py vtable 0x{vt_rva:X}`)")
+
+
+def cmd_vtable(args: argparse.Namespace) -> None:
+    with _open_session(args) as (_, _, _, _, conn):
+        if args.target.lower().startswith("0x"):
+            vt_rows = conn.execute(
+                "SELECT v.vtable_rva, c.demangled, v.subobject_offset, v.entry_count "
+                "FROM vtables v JOIN rtti_classes c ON c.id = v.class_id WHERE v.vtable_rva = ?",
+                (resolve_rva(conn, args.target),),
+            ).fetchall()
+        else:
+            vt_rows = conn.execute(
+                "SELECT v.vtable_rva, c.demangled, v.subobject_offset, v.entry_count "
+                "FROM vtables v JOIN rtti_classes c ON c.id = v.class_id "
+                "WHERE c.demangled LIKE ? ORDER BY LENGTH(c.demangled), v.subobject_offset LIMIT 8",
+                (f"%{args.target}%",),
+            ).fetchall()
+
+        if not vt_rows:
+            print(f"No vtables found for '{args.target}'.")
+            return
+        for vt_rva, demangled, sub_off, cnt in vt_rows:
+            print(f"\nVTable 0x{vt_rva:X}  {demangled}  (subobject +0x{sub_off:X}, {cnt} slots)")
+            for slot, fn_rva in conn.execute(
+                "SELECT slot, func_rva FROM vtable_entries WHERE vtable_rva = ? ORDER BY slot LIMIT ?",
+                (vt_rva, args.limit),
+            ):
+                print(f"  [{slot:3d}] (+0x{slot*8:03X})  {fmt_func_tag(conn, fn_rva)}")
+
+
+def cmd_vtable_xrefs(args: argparse.Namespace) -> None:
+    with _open_session(args) as (_, _, _, _, conn):
+        if args.target.lower().startswith("0x"):
+            vts = [(resolve_rva(conn, args.target), args.target, 0)]
+        else:
+            vts = conn.execute(
+                "SELECT v.vtable_rva, c.demangled, v.subobject_offset "
+                "FROM vtables v JOIN rtti_classes c ON c.id = v.class_id "
+                "WHERE c.demangled LIKE ? ORDER BY LENGTH(c.demangled), v.subobject_offset LIMIT 6",
+                (f"%{args.target}%",),
+            ).fetchall()
+        for vt_rva, cls_name, sub_off in vts:
+            refs = conn.execute(
+                "SELECT DISTINCT from_func_rva, instr_rva FROM xrefs "
+                "WHERE target_rva = ? AND kind = 'vtable' LIMIT 40",
+                (vt_rva,),
+            ).fetchall()
+            print(f"\nVTable Xrefs for {cls_name} (+0x{sub_off:X}) @ 0x{vt_rva:X} ({len(refs)} refs):")
+            for fn_rva, instr_rva in refs:
+                print(f"  @0x{instr_rva:X} in {fmt_func_tag(conn, fn_rva)}")
+
+
+def cmd_str(args: argparse.Namespace) -> None:
+    with _open_session(args) as (_, _, _, _, conn):
+        rows = conn.execute(
+            "SELECT rva, encoding, text FROM strings WHERE text LIKE ? "
+            "ORDER BY LENGTH(text) ASC LIMIT ?",
+            (f"%{args.query}%", args.limit),
+        ).fetchall()
+        if not rows:
+            print(f"No strings matching '{args.query}'.")
+            return
+        for rva, enc, txt in rows:
+            preview = txt[:110].replace("\n", "\\n")
+            print(f'0x{rva:08X} [{enc:5s}] "{preview}"')
+            if args.xrefs:
+                for fn_rva, instr_rva in conn.execute(
+                    "SELECT DISTINCT from_func_rva, instr_rva FROM xrefs "
+                    "WHERE target_rva = ? AND kind = 'str' LIMIT 15",
+                    (rva,),
+                ):
+                    print(f"    <- @0x{instr_rva:X}  {fmt_func_tag(conn, fn_rva)}")
+
+
+def cmd_func(args: argparse.Namespace) -> None:
+    with _open_session(args) as (_, _, _, _, conn):
+        rva = resolve_rva(conn, args.target)
+        row = conn.execute(
+            "SELECT begin_rva, end_rva, size, rtti_class, vtable_rva, vtable_slot "
+            "FROM functions WHERE begin_rva <= ? AND end_rva > ? ORDER BY begin_rva DESC LIMIT 1",
+            (rva, rva),
+        ).fetchone()
+        if not row:
+            print(f"No .pdata function containing RVA 0x{rva:X}")
+            return
+        begin_rva, end_rva, size, rtti_cls, vt_rva, vt_slot = row
+        img_base = get_image_base(conn)
+
+        print(f"Function : {fmt_func_tag(conn, begin_rva)}")
+        print(f"Range    : RVA 0x{begin_rva:X}..0x{end_rva:X} (VA 0x{img_base + begin_rva:X}, {size} bytes)")
+        if rtti_cls:
+            print(f"RTTI     : {rtti_cls} (vtable 0x{vt_rva:X} slot {vt_slot})")
+
+        all_vts = conn.execute(
+            "SELECT v.vtable_rva, c.demangled, v.subobject_offset, e.slot "
+            "FROM vtable_entries e "
+            "JOIN vtables v ON v.vtable_rva = e.vtable_rva "
+            "JOIN rtti_classes c ON c.id = v.class_id "
+            "WHERE e.func_rva = ? LIMIT 10",
+            (begin_rva,),
+        ).fetchall()
+        if all_vts:
+            print("VTable slots:")
+            for vtr, cname, sub, slot in all_vts:
+                print(f"  {cname} (+0x{sub:X}) vtable 0x{vtr:X} [slot {slot}]")
+
+        strs = conn.execute(
+            "SELECT DISTINCT s.rva, s.text FROM xrefs x JOIN strings s ON s.rva = x.target_rva "
+            "WHERE x.from_func_rva = ? AND x.kind = 'str' LIMIT 20",
+            (begin_rva,),
+        ).fetchall()
+        if strs:
+            print(f"Strings referenced ({len(strs)}):")
+            for srva, stxt in strs:
+                print(f'  0x{srva:X}  "{stxt[:90]}"')
+
+        callers = conn.execute(
+            "SELECT DISTINCT from_func_rva, kind FROM xrefs "
+            "WHERE target_rva = ? AND kind IN ('call','tail_jmp') LIMIT 25",
+            (begin_rva,),
+        ).fetchall()
+        print(f"Callers ({len(callers)} shown):")
+        for crva, kind in callers:
+            print(f"  <- [{kind}] {fmt_func_tag(conn, crva)}")
+
+        callees = conn.execute(
+            "SELECT DISTINCT target_rva, kind FROM xrefs "
+            "WHERE from_func_rva = ? AND kind IN ('call','tail_jmp') LIMIT 30",
+            (begin_rva,),
+        ).fetchall()
+        print(f"Callees ({len(callees)} shown):")
+        for trva, kind in callees:
+            print(f"  -> [{kind}] {fmt_func_tag(conn, trva)}")
+
+
+def _cmd_graph(args: argparse.Namespace, direction: str) -> None:
+    with _open_session(args) as (_, _, _, _, conn):
+        root = resolve_rva(conn, args.target)
+        row = conn.execute(
+            "SELECT begin_rva FROM functions WHERE begin_rva <= ? AND end_rva > ? ORDER BY begin_rva DESC LIMIT 1",
+            (root, root),
+        ).fetchone()
+        if row:
+            root = row[0]
+
+        print(f"Root: {fmt_func_tag(conn, root)}")
+        visited: Set[int] = {root}
+        q = deque([(root, 0)])
+        shown = 0
+        arrow = "<-" if direction == "callers" else "->"
+        sql = (
+            "SELECT DISTINCT from_func_rva, kind FROM xrefs WHERE target_rva = ? AND kind IN ('call','tail_jmp') LIMIT ?"
+            if direction == "callers"
+            else "SELECT DISTINCT target_rva, kind FROM xrefs WHERE from_func_rva = ? AND kind IN ('call','tail_jmp') LIMIT ?"
+        )
+        while q and shown < args.limit:
+            cur, depth = q.popleft()
+            if depth >= args.depth:
+                continue
+            indent = "  " * (depth + 1)
+            for nxt, kind in conn.execute(sql, (cur, args.limit)):
+                shown += 1
+                print(f"{indent}{arrow} [{kind}] {fmt_func_tag(conn, nxt)}")
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append((nxt, depth + 1))
+                if shown >= args.limit:
+                    break
+
+
+def cmd_disasm(args: argparse.Namespace) -> None:
+    with _open_session(args) as (_, _, _, bin_path, conn):
+        rva = resolve_rva(conn, args.target)
+        lines = disassemble_function(PEImage(bin_path), conn, rva, max_insns=args.max)
+        print("\n".join(lines))
+
+
+def cmd_fields(args: argparse.Namespace) -> None:
+    with _open_session(args) as (_, _, _, bin_path, conn):
+        pe = PEImage(bin_path)
+        func_items: List[Tuple[int, str, int]] = []
+        seen_rvas: Set[int] = set()
+
+        for tok in args.targets:
+            if tok.lower().startswith(("0x", "id:")) or tok.isdigit():
+                rva = resolve_rva(conn, tok)
+                if rva not in seen_rvas:
+                    seen_rvas.add(rva)
+                    func_items.append((rva, f"0x{rva:X}", 0))
+            else:
+                rows = conn.execute(
+                    "SELECT e.func_rva, c.demangled, v.subobject_offset, e.slot "
+                    "FROM vtables v "
+                    "JOIN rtti_classes c ON c.id = v.class_id "
+                    "JOIN vtable_entries e ON e.vtable_rva = v.vtable_rva "
+                    "WHERE c.demangled LIKE ? "
+                    "ORDER BY LENGTH(c.demangled), v.subobject_offset, e.slot",
+                    (f"%{tok}%",),
+                ).fetchall()
+                if not rows:
+                    print(f"Warning: no RTTI vtable functions found for '{tok}'")
+                    continue
+                top_cls = rows[0][1]
+                print(f"[fields] Auditing RTTI class: {top_cls}")
+                for fn_rva, cname, sub_off, slot in rows:
+                    if cname == top_cls and fn_rva not in seen_rvas:
+                        seen_rvas.add(fn_rva)
+                        sub_s = f"(+0x{sub_off:X})" if sub_off else ""
+                        func_items.append((fn_rva, f"v[{slot}]{sub_s}@0x{fn_rva:X}", sub_off))
+
+        if args.include_callees and func_items:
+            extra: List[Tuple[int, str, int]] = []
+            for fn_rva, _, sub_off in func_items:
+                for (crva,) in conn.execute(
+                    "SELECT DISTINCT target_rva FROM xrefs "
+                    "WHERE from_func_rva = ? AND kind IN ('call','tail_jmp') LIMIT 15",
+                    (fn_rva,),
+                ):
+                    if crva not in seen_rvas:
+                        seen_rvas.add(crva)
+                        extra.append((crva, f"callee@0x{crva:X}", sub_off))
+            func_items.extend(extra[:60])
+
+        if not func_items:
+            print("No functions to audit.")
+            return
+
+        print(f"[fields] Scanning {len(func_items)} functions for [this + offset] accesses...")
+        report = audit_fields_for_functions(pe, conn, func_items)
+        if not report:
+            print("No [this + offset] accesses detected.")
+            return
+
+        print(f"\n{'Offset':<10} {'Width':<10} {'Constants (set/cmp)':<28} {'Writers / Comparers / Readers'}")
+        print("-" * 100)
+        for off in sorted(report.keys()):
+            info = report[off]
+            sizes = ",".join(f"{s}B" for s in sorted(info["sizes"])) or "?"
+            imms = ", ".join(sorted(info["imms"])[:6])
+            parts = []
+            if info["writers"]:
+                parts.append(f"W:{','.join(sorted(info['writers'])[:3])}")
+            if info["cmps"]:
+                parts.append(f"CMP:{','.join(sorted(info['cmps'])[:3])}")
+            if info["readers"]:
+                parts.append(f"R:{','.join(sorted(info['readers'])[:3])}")
+            print(f"+0x{off:<7X} {sizes:<10} {imms:<28} {' | '.join(parts)}")
+
+
+def cmd_aob(args: argparse.Namespace) -> None:
+    with _open_session(args) as (_, _, _, bin_path, conn):
+        rva = resolve_rva(conn, args.target)
+        pat, blen, matches = generate_unique_aob(PEImage(bin_path), rva, min_bytes=args.min_bytes)
+        print(f"Target  : {fmt_func_tag(conn, rva)}")
+        print(f"Length  : {blen} bytes (matches in exec sections: {matches})")
+        print(f"Pattern : {pat}")
+
+
+def cmd_sdk(args: argparse.Namespace) -> None:
+    ws, prof = find_profile(args.profile)
+    sdk_dirs = prof.get("sdk_dirs", [])
+    if not sdk_dirs:
+        print("No sdk_dirs configured in re-profile.json")
+        return
+    q = args.query.lower()
+    hits = 0
+    for d in sdk_dirs:
+        root = d if os.path.isabs(d) else os.path.join(ws, d)
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _, filenames in os.walk(root):
+            for fn in filenames:
+                if not fn.lower().endswith((".h", ".hpp", ".hxx", ".inl", ".cs")):
+                    continue
+                full = os.path.join(dirpath, fn)
+                rel = os.path.relpath(full, ws).replace("\\", "/")
+                if q in fn.lower():
+                    print(f"[FILE] {rel}")
+                    hits += 1
+                    if hits >= args.limit:
+                        return
+                try:
+                    with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                        for lineno, line in enumerate(f, 1):
+                            if q in line.lower():
+                                print(f"  {rel}:{lineno}: {line.strip()[:120]}")
+                                hits += 1
+                                if hits >= args.limit:
+                                    return
+                except OSError:
+                    continue
+    if hits == 0:
+        print(f"No SDK matches for '{args.query}'.")
+
+
+def cmd_ghidra_init(args: argparse.Namespace) -> None:
+    ws, prof = find_profile(args.profile)
+    bin_key, bin_path = select_binary(prof, ws, args.binary)
+    headless = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
+    if not headless:
+        print(f"Ghidra not found. See {os.path.join(SKILL_ROOT, 'references', 'tools-setup.md')}")
+        sys.exit(1)
+    sys.exit(init_ghidra_project(headless, bin_path, get_cache_dir(prof, ws), bin_key, max_mem_gb=args.max_mem))
+
+
+def cmd_decompile(args: argparse.Namespace) -> None:
+    ws, prof = find_profile(args.profile)
+    bin_key, bin_path = select_binary(prof, ws, args.binary)
+    cache_dir = get_cache_dir(prof, ws)
+    headless = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
+    with _open_session(args) as (_, _, _, _, conn):
+        rvas = [resolve_rva(conn, tok) for tok in args.targets]
+        if not headless:
+            print("Ghidra not installed; falling back to annotated disassembly.")
+            pe = PEImage(bin_path)
+            for rva in rvas:
+                print("\n".join(disassemble_function(pe, conn, rva, max_insns=160)))
+            return
+
+    for rva, code in decompile_rvas(headless, bin_path, cache_dir, bin_key, rvas, force=args.force):
+        print(f"\n{'=' * 72}\n// RVA 0x{rva:X}\n{'=' * 72}\n{code}")
+
+
+def _pre_detect_workspace(argv: List[str]) -> Optional[str]:
+    explicit = None
+    for i, tok in enumerate(argv):
+        if tok == "--profile" and i + 1 < len(argv):
+            explicit = argv[i + 1]
+            break
+        if tok.startswith("--profile="):
+            explicit = tok.split("=", 1)[1]
+            break
+    try:
+        ws, _ = find_profile(explicit)
+        return ws
+    except FileNotFoundError:
+        return None
+
+
+def build_parser(workspace: Optional[str]) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="game_re",
+        description="Cross-game reverse engineering index, audit, and decompilation CLI.",
+    )
+    p.add_argument("--profile", help="Explicit path to re-profile.json")
+    p.add_argument("--binary", "-b", help="Target binary key from re-profile.json")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show workspace profile, index stats, active adapters, and tools")
+    sub.add_parser("adapters", help="List all loaded workspace/local adapters")
+
+    sp = sub.add_parser("init", help="Auto-detect game engine/binaries and create re-profile.json + re-kb/")
+    sp.add_argument("--game-dir", help="Path to installed game directory (defaults to cwd)")
+    sp.add_argument("--workspace", help="Mod workspace root (defaults to cwd)")
+    sp.add_argument("--index", action="store_true", help="Build SQLite index after creating profile")
+    sp.add_argument("--force", action="store_true", help="Overwrite existing re-profile.json")
+    sp.add_argument("--dry-run", action="store_true", help="Print detected profile without writing files")
+
+    sp = sub.add_parser("index", help="Build or refresh SQLite static index + active adapters")
+    sp.add_argument("--force", action="store_true", help="Force rebuild of PE and adapter indexes")
+    sp.add_argument("--skip", default="", help="Comma-separated adapter names to skip")
+
+    sp = sub.add_parser("class", help="Search MSVC RTTI classes, inheritance, and vtables")
+    sp.add_argument("query")
+    sp.add_argument("--detail", "-d", action="store_true")
+    sp.add_argument("--all", action="store_true", help="Include std::_Ref_count wrapper classes")
+    sp.add_argument("--limit", type=int, default=20)
+
+    sp = sub.add_parser("vtable", help="Dump vtable slots for a class name or vtable RVA")
+    sp.add_argument("target")
+    sp.add_argument("--limit", type=int, default=160)
+
+    sp = sub.add_parser("vtable-xrefs", help="Find constructors/functions referencing a class vtable")
+    sp.add_argument("target")
+
+    sp = sub.add_parser("str", help="Search indexed ASCII/UTF-16 strings")
+    sp.add_argument("query")
+    sp.add_argument("--xrefs", "-x", action="store_true")
+    sp.add_argument("--limit", type=int, default=30)
+
+    sp = sub.add_parser("func", help="Show function metadata, RTTI owner, strings, callers, and callees")
+    sp.add_argument("target")
+
+    for direction in ("callers", "callees"):
+        sp = sub.add_parser(direction, help=f"Show {direction} of a function")
+        sp.add_argument("target")
+        sp.add_argument("--depth", type=int, default=1)
+        sp.add_argument("--limit", type=int, default=40)
+
+    sp = sub.add_parser("disasm", help="Annotated x64 disassembly of a function")
+    sp.add_argument("target")
+    sp.add_argument("--max", type=int, default=220)
+
+    sp = sub.add_parser("fields", help="Audit [this + offset] accesses across a class or functions")
+    sp.add_argument("targets", nargs="+", help="RTTI class name(s) and/or function RVAs / IDs")
+    sp.add_argument("--include-callees", action="store_true")
+
+    sp = sub.add_parser("aob", help="Generate a verified unique AOB signature pattern")
+    sp.add_argument("target")
+    sp.add_argument("--min-bytes", type=int, default=16)
+
+    sp = sub.add_parser("sdk", help="Search configured SDK header directories")
+    sp.add_argument("query")
+    sp.add_argument("--limit", type=int, default=40)
+
+    sp = sub.add_parser("ghidra-init", help="Run one-time Ghidra Headless analysis on target binary")
+    sp.add_argument("--max-mem", type=int, default=8)
+
+    sp = sub.add_parser("decompile", help="Decompile one or more functions via Ghidra (cached)")
+    sp.add_argument("targets", nargs="+")
+    sp.add_argument("--force", action="store_true")
+
+    # Dynamically register subcommands from <workspace>/.re-adapters and <skill>/local_adapters
+    ctx = make_adapter_ctx()
+    for _, _, _, mod, _ in discover_adapters(workspace):
+        reg = getattr(mod, "register_cli", None)
+        if callable(reg):
+            reg(sub, ctx)
+
+    return p
+
+
+def main() -> None:
+    ws = _pre_detect_workspace(sys.argv[1:])
+    parser = build_parser(ws)
+    args = parser.parse_args()
+    dispatch = {
+        "init": cmd_init,
+        "status": cmd_status,
+        "adapters": cmd_adapters,
+        "index": cmd_index,
+        "class": cmd_class,
+        "vtable": cmd_vtable,
+        "vtable-xrefs": cmd_vtable_xrefs,
+        "str": cmd_str,
+        "func": cmd_func,
+        "callers": lambda a: _cmd_graph(a, "callers"),
+        "callees": lambda a: _cmd_graph(a, "callees"),
+        "disasm": cmd_disasm,
+        "fields": cmd_fields,
+        "aob": cmd_aob,
+        "sdk": cmd_sdk,
+        "ghidra-init": cmd_ghidra_init,
+        "decompile": cmd_decompile,
+    }
+    try:
+        custom_handler = getattr(args, "_handler", None)
+        if callable(custom_handler):
+            custom_handler(args)
+        else:
+            dispatch[args.cmd](args)
+    except Exception as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

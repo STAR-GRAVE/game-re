@@ -1,0 +1,11 @@
+[project]
+name = "game-re-toolkit"
+version = "0.1.0"
+description = "Cross-game reverse engineering index, disassembly, and adapter CLI"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "capstone>=5.0.0",
+]
+
+[tool.uv]
+package = false

@@ -1,0 +1,95 @@
+# Engine-Specific Reverse Engineering Playbooks
+
+Use this guide in **Phase 0** to choose the right discovery layers and workspace `.re-adapters/` for any PC game engine.
+
+---
+
+## 1. CryEngine / Warhorse-Style C++ Engines
+
+- **Primary Binaries**: Main game DLL / EXE (e.g. `Bin/Win64*/<Game>.dll` or `CrySystem.dll`).
+- **Characteristics**:
+  - Heavy MSVC C++ with deep multiple inheritance (`I_*` interfaces implemented by `C_*` classes; secondary vtables have non-zero subobject offsets).
+  - Often compiled with PGO/LTCG (inlined helpers, out-of-order basic blocks, aggressive register reuse).
+  - UI layer is commonly Scaleform GFx (`.gfx`/`.swf` inside ZIP-based `.pak` archives); data layer is XML/Lua inside `Data/*.pak`.
+- **Recommended Workspace Adapters (`.re-adapters/`)**:
+  - Address Library CSV adapter (if community script extender provides stable IDs).
+  - ZIP `.pak` archive indexer (`pak-search` / `pak-cat`).
+  - Scaleform SWF exporter (via JPEXS `ffdec`, if modding Flash UI).
+- **Common Pitfalls**:
+  - Multiple-inheritance `this` pointer shift between interface (`I_*`) and concrete (`C_*`) pointers.
+  - Render thread (`Present`) vs Main thread (`Update`) separation—never invoke non-thread-safe UI/3D engine APIs directly from `Present`.
+  - Level unload / save-load invalidating cached entity or UI pointers.
+
+---
+
+## 2. Unreal Engine 4 / 5
+
+- **Primary Binaries**: `<Game>/Binaries/Win64/<Game>-Win64-Shipping.exe`.
+- **Characteristics**:
+  - Rich runtime reflection (`GObjects`, `GNames`/`FNamePool`, `GWorld`, `UClass`, `UFunction`, `ProcessEvent`).
+  - Blueprint logic + C++ native functions; UI is UMG / Slate.
+- **Recommended Workflow**:
+  - Use **Dumper-7** or **UE4SS** to dump C++ SDK headers & `UFunction` offsets, then point `sdk_dirs` in `re-profile.json` to the dumped SDK.
+  - Use `game_re.py` PE index + Ghidra for native C++ internals outside reflection.
+  - Prefer `ProcessEvent` or `UFunction` native function pointers before raw AOB hooks.
+  - Assets: `FModel` / `retoc` for `.pak` / `.utoc` / `.ucas`.
+
+---
+
+## 3. Unity (Mono vs IL2CPP)
+
+### 3a. Unity Mono
+- **Detection**: `<Game>_Data/Managed/Assembly-CSharp.dll` exists.
+- **Workflow**:
+  - Skip x64 binary RE for managed game logic; decompile `Assembly-CSharp.dll` with `ilspycmd` (and mod via BepInEx + Harmony).
+  - Still apply **Phase 2 Closure Checks** (state machines, all callers, scene unload) and `re-kb/` documentation.
+
+### 3b. Unity IL2CPP
+- **Detection**: `GameAssembly.dll` + `<Game>_Data/il2cpp_data/Metadata/global-metadata.dat`.
+- **Workflow**:
+  - Run **Il2CppDumper** first to produce `dump.cs` and `script.json`.
+  - Add a workspace adapter in `.re-adapters/` to import `script.json` method names into `functions.name` (and point `sdk_dirs` to `dump.cs`).
+  - Import `script.json` into Ghidra so decompiled pseudocode shows exact C# method & field names.
+
+---
+
+## 4. Creation Engine (Bethesda)
+
+- **Primary Binaries**: Main x64 `.exe`.
+- **Workflow**:
+  - Add a workspace Address Library adapter + point `sdk_dirs` to `CommonLib*`.
+  - Add a `.bsa`/`.ba2` archive adapter in `.re-adapters/` if inspecting UI SWF or Papyrus scripts.
+
+---
+
+## 5. Bare MSVC x64 C++ / Proprietary Engines
+
+- **Detection**: No community SDK or reflection dump available.
+- **Workflow**:
+  - Run `game_re.py init --game-dir "<GameDir>" --index` for instant RTTI hierarchy, vtables, strings, xrefs, call graph, and field audits.
+  - Use `game_re.py aob <rva>` to generate version-resilient AOB patterns.
+  - Use `game_re.py decompile <rva>` (Ghidra) for complex optimized functions.
+
+---
+
+## Minimal Baseline `re-profile.json` Schema
+
+```json
+{
+  "game": "MyGame",
+  "engine": "native-cpp",
+  "cache_dir": ".re-cache",
+  "kb_dir": "re-kb",
+  "binaries": {
+    "Game": {
+      "path": "D:/Games/MyGame/Game.exe",
+      "default": true
+    }
+  },
+  "sdk_dirs": [],
+  "tools": {
+    "ghidra_dir": ""
+  }
+}
+```
+*(Workspace adapters in `.re-adapters/` may read additional keys such as `address_library`, `pak_dirs`, etc.)*
