@@ -31,23 +31,29 @@ def _make_cs() -> "Cs":
     return md
 
 
-def _has_table(conn: sqlite3.Connection, table: str) -> bool:
-    return (
+_TABLE_CACHE: Dict[Tuple[int, str], bool] = {}
+
+
+def has_table(conn: sqlite3.Connection, table: str) -> bool:
+    key = (id(conn), table)
+    cached = _TABLE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    exists = (
         conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
         ).fetchone()
         is not None
     )
+    _TABLE_CACHE[key] = exists
+    return exists
 
 
 def _lookup_symbol_label(conn: sqlite3.Connection, rva: int) -> Optional[str]:
-    row = conn.execute(
-        "SELECT name, rtti_class, vtable_slot FROM functions WHERE begin_rva = ?",
-        (rva,),
-    ).fetchone()
+    row = conn.execute("SELECT name FROM functions WHERE begin_rva = ?", (rva,)).fetchone()
     id_row = (
         conn.execute("SELECT id, name FROM address_lib WHERE rva = ? LIMIT 1", (rva,)).fetchone()
-        if _has_table(conn, "address_lib")
+        if has_table(conn, "address_lib")
         else None
     )
 
@@ -73,7 +79,7 @@ def _get_function_spans(
     PGO cold chunks are decoded together with the primary function.
     """
     primary = None
-    if _has_table(conn, "function_chunks"):
+    if has_table(conn, "function_chunks"):
         row = conn.execute(
             "SELECT func_begin FROM function_chunks "
             "WHERE chunk_begin <= ? AND chunk_end > ? ORDER BY chunk_begin DESC LIMIT 1",
@@ -106,7 +112,7 @@ def _get_function_spans(
     # Leaf function (no .pdata entry): bound tightly by next known function/chunk start
     next_bound = func_rva + 0x400
     for tbl, col in (("function_chunks", "chunk_begin"), ("functions", "begin_rva")):
-        if _has_table(conn, tbl):
+        if has_table(conn, tbl):
             nxt = conn.execute(
                 f"SELECT {col} FROM {tbl} WHERE {col} > ? ORDER BY {col} ASC LIMIT 1",
                 (func_rva,),
@@ -199,7 +205,7 @@ def disassemble_function(
                                     "SELECT id, name FROM address_lib WHERE rva = ? LIMIT 1",
                                     (target_rva,),
                                 ).fetchone()
-                                if _has_table(conn, "address_lib")
+                                if has_table(conn, "address_lib")
                                 else None
                             )
                             if id_row:

@@ -586,8 +586,10 @@ def build_pe_index(
     """Build (or rebuild) the complete SQLite index for a PE binary."""
     t0 = time.perf_counter()
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
-    if os.path.exists(db_path):
-        os.remove(db_path)
+    for suffix in ("", "-wal", "-shm"):
+        p = db_path + suffix
+        if os.path.exists(p):
+            os.remove(p)
 
     pe = PEImage(pe_path)
     if verbose:

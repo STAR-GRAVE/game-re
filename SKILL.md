@@ -52,14 +52,14 @@ On a brand-new machine (or whenever `<SKILL_DIR>\.venv\Scripts\python.exe` does 
    - If the game uses engine-specific symbols, reflection SDKs, or archives (e.g., Address Library CSV, `.pak`/`.ba2`, Scaleform `.gfx`, Unity IL2CPP `script.json`, UE5 Dumper-7):
      1. Read [adapter-spec.md](./references/adapter-spec.md).
      2. Create a self-contained adapter in `<workspace>/.re-adapters/<format>.py` implementing `ADAPTER_META`, `matches`, `on_index`, and/or `register_cli`.
-     3. `game_re.py` auto-discovers it with zero edits to the core skill; run `game_re.py index` to enrich shared SQLite tables (`functions`, `address_lib`, `pak_files`).
+     3. `game_re.py` auto-discovers it with zero edits to the core skill; run `game_re.py index` to enrich SQLite (e.g. `functions.name` or adapter-owned tables).
 3. Always check `<workspace>/re-kb/` **before** reversing anything from scratch.
 
 ## Phase 1: Four-Source Parallel Discovery
 
 Never rely on a single layer (e.g., raw disassembly alone). Gather clues across all applicable layers in parallel (for complex multi-layer features, spawn 2-3 `research` subagents in parallel):
 
-1. **SDK & Symbols**: Search community headers / SDK (`game_re.py sdk`) and symbol/ID tables (`game_re.py id`).
+1. **SDK & Symbols**: Search community headers / SDK (`game_re.py sdk`) and symbol/ID adapters (if configured).
 2. **Binary Static Index**: Query SQLite (`game_re.py class`, `vtable`, `vtable-xrefs`, `str`, `func`, `callers`, `callees`, `disasm`, `decompile`).
 3. **Assets / Scripts / UI**: Search game archives, data tables, scripts, blueprints, or UI assets using workspace adapters (if configured).
 4. **Prior Mods & `re-kb/`**: Reuse verified hooks, overlay/input bridges, and known engine quirks in the workspace.
@@ -72,7 +72,7 @@ Never rely on a single layer (e.g., raw disassembly alone). Gather clues across 
    - Dump the full RTTI hierarchy, subobject offsets, and **every** vtable (primary + secondary multiple-inheritance sub-vtables) via `game_re.py class <pattern> --detail`.
    - Confirm exact `this` pointer adjustment when hooking an interface method vs concrete class method.
 2. **State Machine & Lifecycle Closure**
-   - Run `game_re.py fields <class_or_rvas>` to list **every read/write/compare** against `[this + offset]` across the class's methods.
+   - Run `game_re.py fields <class_or_rva> [...]` to list **every read/write/compare** against `[this + offset]` across the class's methods.
    - Map all state enum values and explicitly verify all 5 lifecycle paths:
      `Enter/Start -> Active/Tick -> Normal Complete -> Cancel/Interrupt -> Abort / Save-Load / Level Unload`.
 3. **Caller & Callee Boundary Closure**

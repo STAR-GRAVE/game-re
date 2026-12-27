@@ -25,6 +25,7 @@ from disasm_tools import (
     audit_fields_for_functions,
     disassemble_function,
     generate_unique_aob,
+    has_table,
 )
 from ghidra_bridge import decompile_rvas, find_ghidra_headless, init_ghidra_project
 from pe_engine import PEImage, build_pe_index
@@ -104,20 +105,11 @@ def get_image_base(conn: sqlite3.Connection) -> int:
     return int(row[0]) if row else 0
 
 
-def _has_table(conn: sqlite3.Connection, table: str) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-        ).fetchone()
-        is not None
-    )
-
-
 def resolve_rva(conn: sqlite3.Connection, token: str) -> int:
     """Resolve VA ('0x182B0060F'), RVA ('0x2B0060F'), or adapter ID ('id:123' / '123') to RVA."""
     s = token.strip()
     img_base = get_image_base(conn)
-    has_al = _has_table(conn, "address_lib")
+    has_al = has_table(conn, "address_lib")
 
     if s.lower().startswith("id:"):
         if not has_al:
@@ -151,7 +143,7 @@ def fmt_func_tag(conn: sqlite3.Connection, rva: int) -> str:
     fn = conn.execute("SELECT name, size FROM functions WHERE begin_rva = ?", (rva,)).fetchone()
     al = (
         conn.execute("SELECT id, name FROM address_lib WHERE rva = ? LIMIT 1", (rva,)).fetchone()
-        if _has_table(conn, "address_lib")
+        if has_table(conn, "address_lib")
         else None
     )
     parts = [f"0x{rva:X}"]
@@ -183,10 +175,17 @@ def _adapter_search_dirs(workspace: Optional[str]) -> List[Tuple[str, str]]:
     return dirs
 
 
+_ADAPTER_CACHE: Dict[Optional[str], List[Tuple[str, str, str, Any, Dict[str, Any]]]] = {}
+
+
 def discover_adapters(
     workspace: Optional[str] = None,
 ) -> List[Tuple[str, str, str, Any, Dict[str, Any]]]:
     """Load adapter plugins from `<workspace>/.re-adapters/` and `<skill>/local_adapters/`."""
+    cache_key = os.path.abspath(workspace) if workspace else None
+    if cache_key in _ADAPTER_CACHE:
+        return _ADAPTER_CACHE[cache_key]
+
     found: List[Tuple[str, str, str, Any, Dict[str, Any]]] = []
     seen_names: Set[str] = set()
 
@@ -213,6 +212,7 @@ def discover_adapters(
                     continue
                 seen_names.add(aname)
                 found.append((scope, mod_key, full_path, mod, meta))
+    _ADAPTER_CACHE[cache_key] = found
     return found
 
 
@@ -597,7 +597,7 @@ def cmd_str(args: argparse.Namespace) -> None:
 
 
 def _resolve_func_entry(conn: sqlite3.Connection, rva: int) -> Optional[int]:
-    if _has_table(conn, "function_chunks"):
+    if has_table(conn, "function_chunks"):
         c = conn.execute(
             "SELECT func_begin FROM function_chunks WHERE chunk_begin <= ? AND chunk_end > ? "
             "ORDER BY chunk_begin DESC LIMIT 1",
@@ -854,11 +854,9 @@ def cmd_ghidra_init(args: argparse.Namespace) -> None:
 
 
 def cmd_decompile(args: argparse.Namespace) -> None:
-    ws, prof = find_profile(args.profile)
-    bin_key, bin_path = select_binary(prof, ws, args.binary)
-    cache_dir = get_cache_dir(prof, ws)
-    headless = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
-    with _open_session(args) as (_, _, _, _, conn):
+    with _open_session(args) as (ws, prof, bin_key, bin_path, conn):
+        cache_dir = get_cache_dir(prof, ws)
+        headless = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
         rvas = [resolve_rva(conn, tok) for tok in args.targets]
         if not headless:
             print("Ghidra not installed; falling back to annotated disassembly.")
