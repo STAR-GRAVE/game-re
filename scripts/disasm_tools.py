@@ -64,92 +64,162 @@ def _lookup_symbol_label(conn: sqlite3.Connection, rva: int) -> Optional[str]:
     return None
 
 
+def _get_function_spans(
+    conn: sqlite3.Connection, func_rva: int
+) -> Tuple[int, List[Tuple[int, int]], bool]:
+    """Return (primary_begin_rva, merged_spans, is_leaf_fallback).
+
+    Uses `function_chunks` when present so UNW_FLAG_CHAININFO shrink-wrapped or
+    PGO cold chunks are decoded together with the primary function.
+    """
+    primary = None
+    if _has_table(conn, "function_chunks"):
+        row = conn.execute(
+            "SELECT func_begin FROM function_chunks "
+            "WHERE chunk_begin <= ? AND chunk_end > ? ORDER BY chunk_begin DESC LIMIT 1",
+            (func_rva, func_rva),
+        ).fetchone()
+        if row:
+            primary = row[0]
+            raw_spans = conn.execute(
+                "SELECT chunk_begin, chunk_end FROM function_chunks "
+                "WHERE func_begin = ? ORDER BY chunk_begin ASC",
+                (primary,),
+            ).fetchall()
+            merged: List[Tuple[int, int]] = []
+            for s, e in raw_spans:
+                if merged and s <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+                else:
+                    merged.append((s, e))
+            if merged:
+                return primary, merged, False
+
+    row = conn.execute(
+        "SELECT begin_rva, end_rva, size FROM functions "
+        "WHERE begin_rva <= ? AND end_rva > ? ORDER BY begin_rva DESC LIMIT 1",
+        (func_rva, func_rva),
+    ).fetchone()
+    if row and row[2] > 0:
+        return row[0], [(row[0], row[1])], False
+
+    # Leaf function (no .pdata entry): bound tightly by next known function/chunk start
+    next_bound = func_rva + 0x400
+    for tbl, col in (("function_chunks", "chunk_begin"), ("functions", "begin_rva")):
+        if _has_table(conn, tbl):
+            nxt = conn.execute(
+                f"SELECT {col} FROM {tbl} WHERE {col} > ? ORDER BY {col} ASC LIMIT 1",
+                (func_rva,),
+            ).fetchone()
+            if nxt and nxt[0] < next_bound:
+                next_bound = nxt[0]
+    return func_rva, [(func_rva, max(next_bound, func_rva + 16))], True
+
+
 def disassemble_function(
     pe: PEImage,
     conn: sqlite3.Connection,
     func_rva: int,
     max_insns: int = 220,
 ) -> List[str]:
-    """Return annotated x64 disassembly lines for a function."""
+    """Return annotated x64 disassembly lines for a function (merging chained chunks)."""
     md = _make_cs()
-    row = conn.execute(
-        "SELECT begin_rva, end_rva, name FROM functions WHERE begin_rva <= ? AND end_rva > ? "
-        "ORDER BY begin_rva DESC LIMIT 1",
-        (func_rva, func_rva),
-    ).fetchone()
-    if row:
-        begin_rva, end_rva, fn_name = row
-    else:
-        begin_rva, end_rva, fn_name = func_rva, func_rva + 0x400, None
-
-    size = min(end_rva - begin_rva, 0x8000)
-    code = pe.read_rva(begin_rva, size)
-    if not code:
-        raise ValueError(f"Could not read bytes at RVA 0x{begin_rva:X}")
-
-    header_label = _lookup_symbol_label(conn, begin_rva) or fn_name or f"sub_{begin_rva:X}"
+    begin_rva, spans, is_leaf = _get_function_spans(conn, func_rva)
+    total_bytes = sum(e - s for s, e in spans)
+    header_label = _lookup_symbol_label(conn, begin_rva) or f"sub_{begin_rva:X}"
+    leaf_tag = " [leaf/no-.pdata]" if is_leaf else (f" [{len(spans)} chunks]" if len(spans) > 1 else "")
     lines = [
-        f"; Function {header_label}",
-        f"; RVA: 0x{begin_rva:X} .. 0x{end_rva:X} ({end_rva - begin_rva} bytes)",
+        f"; Function {header_label}{leaf_tag}",
+        f"; RVA: 0x{begin_rva:X} .. 0x{spans[-1][1]:X} ({total_bytes} bytes)",
     ]
 
-    for idx, insn in enumerate(md.disasm(code, begin_rva)):
-        if idx >= max_insns:
-            lines.append(f"; ... truncated after {max_insns} instructions (use --max to see more)")
-            break
+    emitted = 0
+    for span_idx, (span_start, span_end) in enumerate(spans):
+        if span_idx > 0:
+            lines.append(f"; --- [chunk #{span_idx + 1}: 0x{span_start:X}..0x{span_end:X} ({span_end - span_start}B)] ---")
+        size = min(span_end - span_start, 0x8000)
+        code = pe.read_rva(span_start, size)
+        if not code:
+            if span_idx == 0:
+                raise ValueError(f"Could not read bytes at RVA 0x{span_start:X}")
+            continue
 
-        notes: List[str] = []
-        # Resolve direct call/jmp targets
-        if insn.mnemonic in ("call", "jmp") and insn.operands:
-            op0 = insn.operands[0]
-            if op0.type == X86_OP_IMM:
-                target_rva = op0.imm
-                lbl = _lookup_symbol_label(conn, target_rva)
-                if lbl:
-                    notes.append(f"-> {lbl}")
-                else:
-                    notes.append(f"-> sub_{target_rva:X}")
+        max_fwd_branch = span_start
+        for insn in md.disasm(code, span_start):
+            if emitted >= max_insns:
+                lines.append(f"; ... truncated after {max_insns} instructions (use --max to see more)")
+                return lines
 
-        # Resolve RIP-relative references (strings, vtables, globals)
-        for op in insn.operands:
-            if op.type == X86_OP_MEM and op.mem.base == X86_REG_RIP:
-                target_rva = insn.address + insn.size + op.mem.disp
-                srow = conn.execute(
-                    "SELECT text FROM strings WHERE rva = ?", (target_rva,)
-                ).fetchone()
-                if srow:
-                    preview = srow[0][:80].replace("\n", "\\n")
-                    notes.append(f'str "{preview}"')
-                else:
-                    vrow = conn.execute(
-                        "SELECT c.demangled, v.subobject_offset FROM vtables v "
-                        "JOIN rtti_classes c ON c.id = v.class_id WHERE v.vtable_rva = ?",
-                        (target_rva,),
+            # Stop leaf-function fallback cleanly on trailing padding
+            if is_leaf and insn.mnemonic in ("int3", "nop") and insn.address >= max_fwd_branch:
+                break
+
+            notes: List[str] = []
+            # Track forward intra-function branch targets for accurate leaf termination
+            if is_leaf and insn.mnemonic.startswith("j") and insn.operands:
+                op0 = insn.operands[0]
+                if op0.type == X86_OP_IMM and span_start <= op0.imm < span_end:
+                    if op0.imm > max_fwd_branch:
+                        max_fwd_branch = op0.imm
+
+            # Resolve direct call/jmp targets
+            if insn.mnemonic in ("call", "jmp") and insn.operands:
+                op0 = insn.operands[0]
+                if op0.type == X86_OP_IMM:
+                    target_rva = op0.imm
+                    lbl = _lookup_symbol_label(conn, target_rva)
+                    notes.append(f"-> {lbl}" if lbl else f"-> sub_{target_rva:X}")
+
+            # Resolve RIP-relative references (strings, vtables, globals)
+            for op in insn.operands:
+                if op.type == X86_OP_MEM and op.mem.base == X86_REG_RIP:
+                    target_rva = insn.address + insn.size + op.mem.disp
+                    srow = conn.execute(
+                        "SELECT text FROM strings WHERE rva = ?", (target_rva,)
                     ).fetchone()
-                    if vrow:
-                        off_s = f"+0x{vrow[1]:X}" if vrow[1] else ""
-                        notes.append(f"vtable {vrow[0]}{off_s}")
+                    if srow:
+                        preview = srow[0][:80].replace("\n", "\\n")
+                        notes.append(f'str "{preview}"')
                     else:
-                        id_row = (
-                            conn.execute(
-                                "SELECT id, name FROM address_lib WHERE rva = ? LIMIT 1",
-                                (target_rva,),
-                            ).fetchone()
-                            if _has_table(conn, "address_lib")
-                            else None
-                        )
-                        if id_row:
-                            notes.append(
-                                f"global 0x{target_rva:X} ({id_row[1] or ''} ID:{id_row[0]})"
-                            )
+                        vrow = conn.execute(
+                            "SELECT c.demangled, v.subobject_offset FROM vtables v "
+                            "JOIN rtti_classes c ON c.id = v.class_id WHERE v.vtable_rva = ?",
+                            (target_rva,),
+                        ).fetchone()
+                        if vrow:
+                            off_s = f"+0x{vrow[1]:X}" if vrow[1] else ""
+                            notes.append(f"vtable {vrow[0]}{off_s}")
                         else:
-                            notes.append(f"rip->0x{target_rva:X}")
+                            id_row = (
+                                conn.execute(
+                                    "SELECT id, name FROM address_lib WHERE rva = ? LIMIT 1",
+                                    (target_rva,),
+                                ).fetchone()
+                                if _has_table(conn, "address_lib")
+                                else None
+                            )
+                            if id_row:
+                                notes.append(
+                                    f"global 0x{target_rva:X} ({id_row[1] or ''} ID:{id_row[0]})"
+                                )
+                            else:
+                                notes.append(f"rip->0x{target_rva:X}")
 
-        comment = f"  ; {' | '.join(notes)}" if notes else ""
-        lines.append(
-            f"  0x{insn.address:08X} (+0x{insn.address - begin_rva:03X}): "
-            f"{insn.mnemonic:<8} {insn.op_str:<42}{comment}"
-        )
+            comment = f"  ; {' | '.join(notes)}" if notes else ""
+            lines.append(
+                f"  0x{insn.address:08X} (+0x{insn.address - begin_rva:03X}): "
+                f"{insn.mnemonic:<8} {insn.op_str:<42}{comment}"
+            )
+            emitted += 1
+
+            # Stop leaf-function fallback cleanly right after terminating ret/tail-jmp
+            if is_leaf and insn.address >= max_fwd_branch:
+                if insn.mnemonic in ("ret", "retn", "ud2"):
+                    break
+                if insn.mnemonic == "jmp" and insn.operands:
+                    op0 = insn.operands[0]
+                    if op0.type != X86_OP_IMM or not (span_start <= op0.imm < span_end):
+                        break
 
     return lines
 
@@ -200,78 +270,78 @@ def audit_fields_for_functions(
         return fields[off]
 
     for func_rva, label, base_delta in func_items:
-        row = conn.execute(
-            "SELECT begin_rva, end_rva FROM functions WHERE begin_rva = ?",
-            (func_rva,),
-        ).fetchone()
-        if not row:
-            continue
-        begin_rva, end_rva = row
-        size = min(end_rva - begin_rva, 0x4000)
-        code = pe.read_rva(begin_rva, size)
-        if not code:
-            continue
-
-        # Map canonical reg name -> offset relative to primary class `this`
+        _, spans, is_leaf = _get_function_spans(conn, func_rva)
         tracked: Dict[str, int] = {"rcx": base_delta}
 
-        for insn in md.disasm(code, begin_rva):
-            mnem = insn.mnemonic
-            ops = insn.operands
-
-            # Call clobbers volatile registers (rcx no longer guaranteed to be this)
-            if mnem == "call":
-                for vr in _VOLATILE_REGS:
-                    tracked.pop(vr, None)
+        for span_start, span_end in spans:
+            size = min(span_end - span_start, 0x4000)
+            code = pe.read_rva(span_start, size)
+            if not code:
                 continue
 
-            # Record memory accesses (skip `lea`, which computes an address without dereferencing)
-            if ops and mnem != "lea":
-                for op_idx, op in enumerate(ops):
-                    if op.type == X86_OP_MEM and op.mem.base != 0 and op.mem.index == 0:
-                        bname = _REG_GROUPS.get(insn.reg_name(op.mem.base))
-                        if bname in tracked:
-                            eff_off = tracked[bname] + op.mem.disp
-                            if 0 <= eff_off <= 0x4000:
-                                rec = _rec(eff_off)
-                                if op.size:
-                                    rec["sizes"].add(op.size)
-                                is_write = op_idx == 0 and mnem in (
-                                    "mov", "movzx", "movsx", "movss", "movsd",
-                                    "movaps", "movups", "movd", "movq",
-                                    "add", "sub", "or", "and", "xor", "inc", "dec",
-                                    "xchg", "lock",
-                                )
-                                is_cmp = mnem in ("cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd")
-                                if is_cmp:
-                                    rec["cmps"].add(label)
-                                    if len(ops) >= 2 and ops[1].type == X86_OP_IMM:
-                                        rec["imms"].add(f"cmp:{ops[1].imm}")
-                                elif is_write:
-                                    rec["writers"].add(label)
-                                    if len(ops) >= 2 and ops[1].type == X86_OP_IMM:
-                                        rec["imms"].add(f"set:{ops[1].imm}")
-                                else:
-                                    rec["readers"].add(label)
+            for insn in md.disasm(code, span_start):
+                mnem = insn.mnemonic
+                ops = insn.operands
 
-            # Update register tracking for mov / lea
-            if len(ops) >= 2 and ops[0].type == X86_OP_REG:
-                dst = _REG_GROUPS.get(insn.reg_name(ops[0].reg))
-                if dst:
-                    if mnem == "mov" and ops[1].type == X86_OP_REG:
-                        src = _REG_GROUPS.get(insn.reg_name(ops[1].reg))
-                        if src in tracked:
-                            tracked[dst] = tracked[src]
-                        else:
+                if is_leaf and mnem in ("int3", "nop"):
+                    break
+
+                # Call clobbers volatile registers (rcx no longer guaranteed to be this)
+                if mnem == "call":
+                    for vr in _VOLATILE_REGS:
+                        tracked.pop(vr, None)
+                    continue
+
+                # Record memory accesses (skip `lea`, which computes an address without dereferencing)
+                if ops and mnem != "lea":
+                    for op_idx, op in enumerate(ops):
+                        if op.type == X86_OP_MEM and op.mem.base != 0 and op.mem.index == 0:
+                            bname = _REG_GROUPS.get(insn.reg_name(op.mem.base))
+                            if bname in tracked:
+                                eff_off = tracked[bname] + op.mem.disp
+                                if 0 <= eff_off <= 0x4000:
+                                    rec = _rec(eff_off)
+                                    if op.size:
+                                        rec["sizes"].add(op.size)
+                                    is_write = op_idx == 0 and mnem in (
+                                        "mov", "movzx", "movsx", "movss", "movsd",
+                                        "movaps", "movups", "movd", "movq",
+                                        "add", "sub", "or", "and", "xor", "inc", "dec",
+                                        "xchg", "lock",
+                                    )
+                                    is_cmp = mnem in ("cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd")
+                                    if is_cmp:
+                                        rec["cmps"].add(label)
+                                        if len(ops) >= 2 and ops[1].type == X86_OP_IMM:
+                                            rec["imms"].add(f"cmp:{ops[1].imm}")
+                                    elif is_write:
+                                        rec["writers"].add(label)
+                                        if len(ops) >= 2 and ops[1].type == X86_OP_IMM:
+                                            rec["imms"].add(f"set:{ops[1].imm}")
+                                    else:
+                                        rec["readers"].add(label)
+
+                # Update register tracking for mov / lea
+                if len(ops) >= 2 and ops[0].type == X86_OP_REG:
+                    dst = _REG_GROUPS.get(insn.reg_name(ops[0].reg))
+                    if dst:
+                        if mnem == "mov" and ops[1].type == X86_OP_REG:
+                            src = _REG_GROUPS.get(insn.reg_name(ops[1].reg))
+                            if src in tracked:
+                                tracked[dst] = tracked[src]
+                            else:
+                                tracked.pop(dst, None)
+                        elif mnem == "lea" and ops[1].type == X86_OP_MEM and ops[1].mem.index == 0:
+                            src = _REG_GROUPS.get(insn.reg_name(ops[1].mem.base))
+                            if src in tracked:
+                                tracked[dst] = tracked[src] + ops[1].mem.disp
+                            else:
+                                tracked.pop(dst, None)
+                        elif mnem not in ("cmp", "test"):
                             tracked.pop(dst, None)
-                    elif mnem == "lea" and ops[1].type == X86_OP_MEM and ops[1].mem.index == 0:
-                        src = _REG_GROUPS.get(insn.reg_name(ops[1].mem.base))
-                        if src in tracked:
-                            tracked[dst] = tracked[src] + ops[1].mem.disp
-                        else:
-                            tracked.pop(dst, None)
-                    elif mnem not in ("cmp", "test"):
-                        tracked.pop(dst, None)
+
+                if is_leaf and mnem in ("ret", "retn", "ud2"):
+                    break
 
     return fields
 

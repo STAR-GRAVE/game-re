@@ -32,7 +32,11 @@ On a brand-new machine (or whenever `<SKILL_DIR>\.venv\Scripts\python.exe` does 
    powershell -ExecutionPolicy Bypass -File (Join-Path $HOME '.gemini\config\skills\game-re\scripts\bootstrap.ps1')
    ```
    - This creates the isolated `.venv` (`capstone`) and checks whether optional `JDK` / `Ghidra` is available on this machine.
-2. Core indexing, RTTI/vtable inspection, Call Graph, annotated disassembly, Field-Access state auditing, and AOB generation work **immediately** with zero external tools installed. Optional Ghidra unlocks cached C pseudocode (`decompile`).
+2. **Missing Static RE Tool Policy (Ask Before Falling Back)**:
+   - When the detected engine or current RE task would strongly benefit from an external static RE tool that is **not installed** on this machine (e.g., **Ghidra** for complex PGO/LTCG native functions, **Cpp2IL / Il2CppDumper** for Unity IL2CPP, **ilspycmd** for Unity Mono, **Dumper-7 / UE4SS** for Unreal Engine, or **JPEXS `ffdec`** for Scaleform UI):
+     1. **Pause and ask the user first** — state concisely which tool is missing, what accuracy/speed gain it gives, and the shortest install command/link.
+     2. **Only after the user declines or asks to proceed without installing**, fall back to zero-dependency alternatives (annotated Capstone disassembly, writing a lightweight pure-Python parser adapter in `<workspace>/.re-adapters/`, etc.).
+   - Core indexing, RTTI/vtable inspection, Call Graph, annotated disassembly, Field-Access auditing, and AOB generation always work out of the box with zero external tools.
 
 ## Phase 0: New Game Cold-Start & Engine Routing
 
@@ -112,7 +116,7 @@ After in-game verification succeeds, append newly verified, reusable engine fact
 | `func <rva_or_id>` | Show function metadata, bounds, RTTI owner, callers & callees |
 | `callers <rva_or_id>` / `callees <rva_or_id>` | Inspect call graph neighborhood (supports `--depth 2`) |
 | `disasm <rva_or_id> [--max 220]` | Annotated x64 disassembly (resolves strings, vtables, callees, symbols) |
-| `fields <class_or_rvas>` | Audit `[this + offset]` reads/writes/immediates across class methods |
+| `fields <class_or_rva> [...]` | Audit `[this + offset]` reads/writes/immediates across a class or one/more RVAs (space- or comma-separated) |
 | `aob <rva_or_id>` | Generate a unique wildcarded AOB signature pattern |
 | `sdk <query>` | Search configured SDK headers |
 | `ghidra-init` / `decompile <rva_or_id...>` | Initialize Ghidra project or decompile target functions to C pseudocode (cached) |

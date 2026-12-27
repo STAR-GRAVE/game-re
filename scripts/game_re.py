@@ -303,6 +303,7 @@ def _detect_game_layout(game_dir: str, workspace: str) -> Dict[str, Any]:
     return {
         "game": game_name,
         "engine": engine,
+        "game_dir": gdir.replace("\\", "/"),
         "cache_dir": ".re-cache",
         "kb_dir": "re-kb",
         "binaries": (
@@ -421,7 +422,7 @@ def cmd_status(args: argparse.Namespace) -> None:
                 r[0]
                 for r in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
-                    "AND name NOT IN ('meta', 'sections', 'rtti_bases', 'vtable_entries') ORDER BY name"
+                    "AND name NOT IN ('meta', 'sections', 'rtti_bases', 'vtable_entries', 'function_chunks') ORDER BY name"
                 )
             ]
             counts = {tbl: conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0] for tbl in tables}
@@ -588,14 +589,36 @@ def cmd_str(args: argparse.Namespace) -> None:
                     print(f"    <- @0x{instr_rva:X}  {fmt_func_tag(conn, fn_rva)}")
 
 
+def _resolve_func_entry(conn: sqlite3.Connection, rva: int) -> Optional[int]:
+    if _has_table(conn, "function_chunks"):
+        c = conn.execute(
+            "SELECT func_begin FROM function_chunks WHERE chunk_begin <= ? AND chunk_end > ? "
+            "ORDER BY chunk_begin DESC LIMIT 1",
+            (rva, rva),
+        ).fetchone()
+        if c:
+            return int(c[0])
+    f = conn.execute(
+        "SELECT begin_rva FROM functions WHERE begin_rva <= ? AND end_rva > ? "
+        "ORDER BY begin_rva DESC LIMIT 1",
+        (rva, rva),
+    ).fetchone()
+    return int(f[0]) if f else None
+
+
 def cmd_func(args: argparse.Namespace) -> None:
     with _open_session(args) as (_, _, _, _, conn):
         rva = resolve_rva(conn, args.target)
-        row = conn.execute(
-            "SELECT begin_rva, end_rva, size, rtti_class, vtable_rva, vtable_slot "
-            "FROM functions WHERE begin_rva <= ? AND end_rva > ? ORDER BY begin_rva DESC LIMIT 1",
-            (rva, rva),
-        ).fetchone()
+        entry = _resolve_func_entry(conn, rva)
+        row = (
+            conn.execute(
+                "SELECT begin_rva, end_rva, size, rtti_class, vtable_rva, vtable_slot "
+                "FROM functions WHERE begin_rva = ?",
+                (entry,),
+            ).fetchone()
+            if entry is not None
+            else None
+        )
         if not row:
             print(f"No .pdata function containing RVA 0x{rva:X}")
             return
@@ -652,12 +675,9 @@ def cmd_func(args: argparse.Namespace) -> None:
 def _cmd_graph(args: argparse.Namespace, direction: str) -> None:
     with _open_session(args) as (_, _, _, _, conn):
         root = resolve_rva(conn, args.target)
-        row = conn.execute(
-            "SELECT begin_rva FROM functions WHERE begin_rva <= ? AND end_rva > ? ORDER BY begin_rva DESC LIMIT 1",
-            (root, root),
-        ).fetchone()
-        if row:
-            root = row[0]
+        resolved = _resolve_func_entry(conn, root)
+        if resolved is not None:
+            root = resolved
 
         print(f"Root: {fmt_func_tag(conn, root)}")
         visited: Set[int] = {root}
@@ -697,7 +717,14 @@ def cmd_fields(args: argparse.Namespace) -> None:
         func_items: List[Tuple[int, str, int]] = []
         seen_rvas: Set[int] = set()
 
-        for tok in args.targets:
+        expanded_targets: List[str] = []
+        for raw_tok in args.targets:
+            for piece in raw_tok.split(","):
+                piece = piece.strip()
+                if piece:
+                    expanded_targets.append(piece)
+
+        for tok in expanded_targets:
             if tok.lower().startswith(("0x", "id:")) or tok.isdigit():
                 rva = resolve_rva(conn, tok)
                 if rva not in seen_rvas:

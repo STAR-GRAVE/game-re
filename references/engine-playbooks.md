@@ -47,9 +47,9 @@ Use this guide in **Phase 0** to choose the right discovery layers and workspace
 ### 3b. Unity IL2CPP
 - **Detection**: `GameAssembly.dll` + `<Game>_Data/il2cpp_data/Metadata/global-metadata.dat`.
 - **Workflow**:
-  - Run **Il2CppDumper** first to produce `dump.cs` and `script.json`.
-  - Add a workspace adapter in `.re-adapters/` to import `script.json` method names into `functions.name` (and point `sdk_dirs` to `dump.cs`).
-  - Import `script.json` into Ghidra so decompiled pseudocode shows exact C# method & field names.
+  - Prefer **Cpp2IL** (supports modern Unity 6 / metadata v31+) or **Il2CppDumper** (v24–v29) to produce `dump.cs` / `script.json` (ask the user if they want to install one first before falling back).
+  - If the user prefers zero external tools and metadata is unencrypted, build a lightweight pure-Python workspace adapter in `.re-adapters/` that parses `global-metadata.dat` + `Il2CppCodeGenModule` tables in `GameAssembly.dll`.
+  - Populate `functions.name` (including leaf functions via `INSERT OR IGNORE` + `UPDATE`) and optionally import `script.json` into Ghidra.
 
 ---
 
@@ -78,6 +78,7 @@ Use this guide in **Phase 0** to choose the right discovery layers and workspace
 {
   "game": "MyGame",
   "engine": "native-cpp",
+  "game_dir": "D:/Games/MyGame",
   "cache_dir": ".re-cache",
   "kb_dir": "re-kb",
   "binaries": {

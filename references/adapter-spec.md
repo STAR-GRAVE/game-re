@@ -40,10 +40,17 @@ def on_index(
     ...
 
 def register_cli(subparsers, ctx) -> None:
-    """Register adapter-specific subcommands on `game_re.py` (e.g. `id`, `pak-search`, `swf-search`).
-    `ctx` exposes:
-      ctx.skill_root, ctx.find_profile, ctx.select_binary, ctx.get_cache_dir,
-      ctx.get_db_path, ctx.open_db, ctx.get_image_base, ctx.resolve_rva, ctx.fmt_func_tag
+    """Register adapter-specific subcommands on `game_re.py`.
+    Exact `ctx` helper signatures:
+      ctx.skill_root: str
+      ctx.find_profile(explicit: Optional[str] = None) -> Tuple[str, Dict[str, Any]]  # (workspace, profile)
+      ctx.select_binary(profile: Dict[str, Any], workspace: str, bin_key: Optional[str] = None) -> Tuple[str, str]  # (key, abs_path)
+      ctx.get_cache_dir(profile: Dict[str, Any], workspace: str) -> str
+      ctx.get_db_path(cache_dir: str, bin_key: str) -> str
+      ctx.open_db(db_path: str) -> sqlite3.Connection
+      ctx.get_image_base(conn: sqlite3.Connection) -> int
+      ctx.resolve_rva(conn: sqlite3.Connection, token: str) -> int
+      ctx.fmt_func_tag(conn: sqlite3.Connection, rva: int) -> str
     """
     sp = subparsers.add_parser("my-cmd", help="...")
     sp.set_defaults(_handler=lambda args: ...)
@@ -51,12 +58,12 @@ def register_cli(subparsers, ctx) -> None:
 
 ## 2. SQLite Integration Rules
 
-The core PE indexer creates only pure PE tables (`meta`, `sections`, `functions`, `rtti_classes`, `rtti_bases`, `vtables`, `vtable_entries`, `strings`, `xrefs`).
+The core PE indexer creates only pure PE tables (`meta`, `sections`, `functions`, `function_chunks`, `rtti_classes`, `rtti_bases`, `vtables`, `vtable_entries`, `strings`, `xrefs`).
 Each adapter is responsible for creating its own tables (`CREATE TABLE IF NOT EXISTS ...`) during `on_index`. To automatically enrich core commands (`disasm`, `func`, `callers`, `callees`, `fields`):
 
 | Data Kind | Table Convention | Effect |
 |---|---|---|
-| Function / Method names by RVA (Il2CppDumper, PDB, MAP, UE SDK) | `UPDATE functions SET name = ? WHERE begin_rva = ?` | Immediately annotates `disasm`, `func`, `callers`, `callees` |
+| Function / Method names by RVA (Il2CppDumper, Cpp2IL, PDB, MAP, UE SDK) | `INSERT OR IGNORE INTO functions(begin_rva, end_rva, size, name) VALUES (rva, rva + 1, 0, name)` followed by `UPDATE functions SET name = ? WHERE begin_rva = ?` | Annotates both `.pdata` functions and **leaf (no-`.pdata`) functions** in `disasm`, `func`, `callers`, `callees` |
 | Optional Stable Symbol IDs (KCSE, SKSE, SFSE) | Create & populate `address_lib(id, rva, name, kind, extra)` | Core auto-detects table presence to resolve numeric IDs and annotate calls |
 | Custom archives / assets (`.pak`, `.bsa`, `.ba2`, `.utoc`) | Create adapter-owned table (e.g. `pak_files`) | Automatically counted in `game_re.py status` and queried by adapter CLI commands |
 

@@ -115,16 +115,10 @@ class PEImage:
 
 
 def demangle_rtti_name(mangled: str) -> str:
-    """Best-effort clean demangler for MSVC RTTI TypeDescriptor names.
-
-    Example:
-      '.?AVC_SkipTime@playermodule@wh@@' -> 'wh::playermodule::C_SkipTime'
-      '.?AU?$S_Foo@H@wh@@'               -> 'wh::S_Foo<...>'
-    """
+    """Best-effort clean demangler for MSVC RTTI TypeDescriptor names."""
     s = mangled
     if s.startswith(".?AV") or s.startswith(".?AU") or s.startswith(".?AW4"):
-        prefix_len = 5 if s.startswith(".?AW4") else 4
-        body = s[prefix_len:]
+        body = s[5:] if s.startswith(".?AW4") else s[4:]
     else:
         return s
 
@@ -136,22 +130,21 @@ def demangle_rtti_name(mangled: str) -> str:
     n = len(body)
     while i < n:
         if body[i : i + 2] == "?$":
-            # Template instantiation: ?$Name@args@@
             end_name = body.find("@", i + 2)
             if end_name == -1:
                 parts.append(body[i + 2 :])
                 break
             tname = body[i + 2 : end_name]
-            # Skip balanced template arguments up to closing '@'
+            # Find closing '@@' of this template instantiation, respecting nested '?$'
             depth = 1
             j = end_name + 1
             while j < n and depth > 0:
                 if body[j : j + 2] == "?$":
                     depth += 1
                     j += 2
-                elif body[j] == "@":
+                elif body[j : j + 2] == "@@":
                     depth -= 1
-                    j += 1
+                    j += 2
                 else:
                     j += 1
             parts.append(f"{tname}<...>")
@@ -201,6 +194,12 @@ CREATE TABLE IF NOT EXISTS functions (
     rtti_class TEXT,
     vtable_rva INTEGER,
     vtable_slot INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS function_chunks (
+    chunk_begin INTEGER PRIMARY KEY,
+    chunk_end INTEGER NOT NULL,
+    func_begin INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS rtti_classes (
@@ -256,26 +255,88 @@ CREATE INDEX IF NOT EXISTS idx_rtti_bases_base ON rtti_bases(base_demangled);
 CREATE INDEX IF NOT EXISTS idx_vtables_cls ON vtables(class_id);
 CREATE INDEX IF NOT EXISTS idx_vtable_entries_func ON vtable_entries(func_rva);
 CREATE INDEX IF NOT EXISTS idx_functions_cls ON functions(rtti_class);
+CREATE INDEX IF NOT EXISTS idx_func_chunks_owner ON function_chunks(func_begin);
 CREATE INDEX IF NOT EXISTS idx_strings_text ON strings(text);
 CREATE INDEX IF NOT EXISTS idx_xrefs_from ON xrefs(from_func_rva, kind);
 CREATE INDEX IF NOT EXISTS idx_xrefs_target ON xrefs(target_rva, kind);
 """
 
 
-def _extract_pdata_functions(pe: PEImage) -> List[Tuple[int, int]]:
+def _extract_pdata_functions(
+    pe: PEImage,
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int, int]]]:
+    """Parse .pdata and merge UNW_FLAG_CHAININFO child chunks into their primary function.
+
+    Returns:
+      funcs: sorted list of (primary_begin_rva, contiguous_end_rva)
+      chunks: sorted list of (chunk_begin, chunk_end, primary_begin_rva)
+    """
     if not pe.pdata_rva or not pe.pdata_size:
-        return []
+        return [], []
     raw = pe.read_rva(pe.pdata_rva, pe.pdata_size)
     if not raw:
-        return []
-    funcs: Dict[int, int] = {}
-    for begin_rva, end_rva, _ in struct.iter_unpack("<III", raw[: (len(raw) // 12) * 12]):
+        return [], []
+
+    entries: Dict[int, Tuple[int, int]] = {}  # begin_rva -> (end_rva, unwind_rva)
+    for begin_rva, end_rva, unwind_rva in struct.iter_unpack(
+        "<III", raw[: (len(raw) // 12) * 12]
+    ):
         if begin_rva == 0 or end_rva <= begin_rva:
             continue
-        prev = funcs.get(begin_rva, 0)
-        if end_rva > prev:
-            funcs[begin_rva] = end_rva
-    return sorted(funcs.items())
+        prev = entries.get(begin_rva)
+        if prev is None or end_rva > prev[0]:
+            entries[begin_rva] = (end_rva, unwind_rva)
+
+    # Resolve UNW_FLAG_CHAININFO (flags & 0x04) parent pointers
+    parent_map: Dict[int, int] = {}
+    for begin_rva, (_, unwind_rva) in entries.items():
+        if not unwind_rva:
+            continue
+        hdr = pe.read_rva(unwind_rva, 4)
+        if not hdr:
+            continue
+        flags = hdr[0] >> 3
+        if not (flags & 0x04):
+            continue
+        code_count = hdr[2]
+        aligned_codes = (code_count + 1) & ~1
+        chain_off = unwind_rva + 4 + aligned_codes * 2
+        chain_raw = pe.read_rva(chain_off, 12)
+        if not chain_raw:
+            continue
+        p_begin, _, _ = struct.unpack("<III", chain_raw)
+        if p_begin and p_begin != begin_rva and p_begin in entries:
+            parent_map[begin_rva] = p_begin
+
+    def _find_root(rva: int) -> int:
+        cur = rva
+        for _ in range(16):
+            nxt = parent_map.get(cur)
+            if nxt is None or nxt == cur:
+                break
+            cur = nxt
+        return cur
+
+    by_root: Dict[int, List[Tuple[int, int]]] = {}
+    chunks: List[Tuple[int, int, int]] = []
+    for begin_rva, (end_rva, _) in entries.items():
+        root = _find_root(begin_rva)
+        chunks.append((begin_rva, end_rva, root))
+        by_root.setdefault(root, []).append((begin_rva, end_rva))
+
+    # Compute contiguous span starting at root (merges adjacent shrink-wrapped chunks)
+    funcs: List[Tuple[int, int]] = []
+    for root, spans in by_root.items():
+        spans.sort()
+        cur_end = entries[root][0]
+        for s_begin, s_end in spans:
+            if s_begin <= cur_end and s_end > cur_end:
+                cur_end = s_end
+        funcs.append((root, cur_end))
+
+    funcs.sort()
+    chunks.sort()
+    return funcs, chunks
 
 
 def _extract_rtti_and_vtables(
@@ -444,8 +505,9 @@ def _extract_strings(pe: PEImage, min_len: int = 5) -> Dict[int, Tuple[str, str]
 
 def _scan_text_xrefs(
     pe: PEImage,
-    func_begins: List[int],
-    func_ends: List[int],
+    chunk_begins: List[int],
+    chunk_ends: List[int],
+    chunk_owners: List[int],
     func_start_set: Set[int],
     string_rvas: Set[int],
     vtable_rvas: Set[int],
@@ -455,9 +517,9 @@ def _scan_text_xrefs(
     interesting_lea = string_rvas | vtable_rvas
 
     def _find_owner_func(rva: int) -> int:
-        idx = bisect.bisect_right(func_begins, rva) - 1
-        if idx >= 0 and rva < func_ends[idx]:
-            return func_begins[idx]
+        idx = bisect.bisect_right(chunk_begins, rva) - 1
+        if idx >= 0 and rva < chunk_ends[idx]:
+            return chunk_owners[idx]
         return 0
 
     lea_re = re.compile(
@@ -534,12 +596,16 @@ def build_pe_index(
             f"({pe.file_size / (1024*1024):.1f} MB, ImageBase=0x{pe.image_base:X})"
         )
 
-    funcs = _extract_pdata_functions(pe)
-    func_begins = [f[0] for f in funcs]
-    func_ends = [f[1] for f in funcs]
-    func_start_set = set(func_begins)
+    funcs, chunks = _extract_pdata_functions(pe)
+    chunk_begins = [c[0] for c in chunks]
+    chunk_ends = [c[1] for c in chunks]
+    chunk_owners = [c[2] for c in chunks]
+    func_start_set = {f[0] for f in funcs}
     if verbose:
-        print(f"[index] .pdata functions: {len(funcs):,} ({time.perf_counter()-t0:.1f}s)")
+        print(
+            f"[index] .pdata functions: {len(funcs):,} ({len(chunks):,} chunks) "
+            f"({time.perf_counter()-t0:.1f}s)"
+        )
 
     td_map, bases_by_td, vtables = _extract_rtti_and_vtables(pe)
     if verbose:
@@ -554,7 +620,7 @@ def build_pe_index(
 
     vtable_rvas = {v[0] for v in vtables}
     xrefs = _scan_text_xrefs(
-        pe, func_begins, func_ends, func_start_set, set(strings.keys()), vtable_rvas
+        pe, chunk_begins, chunk_ends, chunk_owners, func_start_set, set(strings.keys()), vtable_rvas
     )
     if verbose:
         print(f"[index] Xrefs (call/tail/str/vtable): {len(xrefs):,} ({time.perf_counter()-t0:.1f}s)")
@@ -649,6 +715,7 @@ def build_pe_index(
                 (begin_rva, end_rva, end_rva - begin_rva, None, None, None, None)
             )
     cur.executemany("INSERT OR REPLACE INTO functions VALUES (?, ?, ?, ?, ?, ?, ?)", fn_rows)
+    cur.executemany("INSERT OR REPLACE INTO function_chunks VALUES (?, ?, ?)", chunks)
 
     cur.executemany(
         "INSERT OR IGNORE INTO strings VALUES (?, ?, ?)",
