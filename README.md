@@ -29,7 +29,7 @@ Inside any game mod workspace (or let the agent run `init` automatically):
 $skill = Join-Path $HOME '.gemini\config\skills\game-re'
 $re = { & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" @args }
 
-& $re init --game-dir "D:\Games\MyGame" --index
+& $re init --game-dir "D:\Games\MyGame" --engine native-cpp --index
 & $re status
 & $re class MyClass --detail
 & $re fields MyClass

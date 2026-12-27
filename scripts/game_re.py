@@ -243,41 +243,46 @@ _IGNORE_BIN_PREFIXES = (
 )
 
 
-def _detect_game_layout(game_dir: str, workspace: str) -> Dict[str, Any]:
+def _detect_game_layout(
+    game_dir: str,
+    workspace: str,
+    engine: str = "native-cpp",
+    explicit_binary: Optional[str] = None,
+) -> Dict[str, Any]:
     gdir = os.path.abspath(game_dir)
     game_name = os.path.basename(gdir.rstrip("\\/")) or os.path.basename(workspace)
 
-    engine = "native-cpp"
     primary_key = "Game"
     primary_path = ""
-    exe_cands: List[Tuple[int, str]] = []
-    dll_cands: List[Tuple[int, str]] = []
 
-    for dirpath, dirnames, filenames in os.walk(gdir):
-        if os.path.relpath(dirpath, gdir).count(os.sep) > 4:
-            dirnames[:] = []
-            continue
-        for fn in filenames:
-            low = fn.lower()
-            full = os.path.join(dirpath, fn)
-            if low == "assembly-csharp.dll":
-                engine, primary_key, primary_path = "unity-mono", "AssemblyCSharp", full
-            elif low == "gameassembly.dll":
-                engine, primary_key, primary_path = "unity-il2cpp", "GameAssembly", full
-            elif low.endswith("-win64-shipping.exe"):
-                engine, primary_key, primary_path = "unreal", os.path.splitext(fn)[0], full
-            elif low.endswith((".exe", ".dll")):
+    if explicit_binary:
+        cand = explicit_binary if os.path.isabs(explicit_binary) else os.path.join(gdir, explicit_binary)
+        if not os.path.isfile(cand):
+            raise FileNotFoundError(f"Specified binary not found: {cand}")
+        primary_path = os.path.abspath(cand)
+        primary_key = os.path.splitext(os.path.basename(primary_path))[0]
+    else:
+        exe_cands: List[Tuple[int, str]] = []
+        dll_cands: List[Tuple[int, str]] = []
+        for dirpath, dirnames, filenames in os.walk(gdir):
+            if os.path.relpath(dirpath, gdir).count(os.sep) > 4:
+                dirnames[:] = []
+                continue
+            for fn in filenames:
+                low = fn.lower()
+                if not low.endswith((".exe", ".dll")):
+                    continue
                 if any(low.startswith(p) for p in _IGNORE_BIN_PREFIXES):
                     continue
                 if any(w in low for w in ("launcher", "redist", "setup")):
                     continue
+                full = os.path.join(dirpath, fn)
                 try:
                     sz = os.path.getsize(full)
                 except OSError:
                     continue
                 (exe_cands if low.endswith(".exe") else dll_cands).append((sz, full))
 
-    if not primary_path:
         exe_cands.sort(reverse=True)
         dll_cands.sort(reverse=True)
         if exe_cands and exe_cands[0][0] >= 5 * 1024 * 1024:
@@ -327,11 +332,13 @@ def cmd_init(args: argparse.Namespace) -> None:
     if not os.path.isdir(game_dir):
         raise FileNotFoundError(f"Game directory not found: {game_dir}")
 
-    prof = _detect_game_layout(game_dir, ws)
+    prof = _detect_game_layout(
+        game_dir, ws, engine=args.engine, explicit_binary=args.main_binary
+    )
     prof_path = os.path.join(ws, "re-profile.json")
 
-    print(f"[init] Detected game   : {prof['game']}")
-    print(f"[init] Detected engine : {prof['engine']}")
+    print(f"[init] Game            : {prof['game']}")
+    print(f"[init] Engine          : {prof['engine']}")
     for k, v in prof["binaries"].items():
         print(f"[init] Primary binary  : [{k}] {v['path']}")
     if prof["sdk_dirs"]:
@@ -892,12 +899,14 @@ def build_parser(workspace: Optional[str]) -> argparse.ArgumentParser:
     sub.add_parser("status", help="Show workspace profile, index stats, active adapters, and tools")
     sub.add_parser("adapters", help="List all loaded workspace/local adapters")
 
-    sp = sub.add_parser("init", help="Auto-detect game engine/binaries and create re-profile.json + re-kb/")
+    sp = sub.add_parser("init", help="Scaffold re-profile.json + re-kb/ for a game workspace")
     sp.add_argument("--game-dir", help="Path to installed game directory (defaults to cwd)")
     sp.add_argument("--workspace", help="Mod workspace root (defaults to cwd)")
+    sp.add_argument("--engine", default="native-cpp", help="Engine label identified by the agent (e.g. unreal, unity-il2cpp, unity-mono, cryengine, native-cpp)")
+    sp.add_argument("--main-binary", help="Explicit primary .exe/.dll path (absolute or relative to --game-dir)")
     sp.add_argument("--index", action="store_true", help="Build SQLite index after creating profile")
     sp.add_argument("--force", action="store_true", help="Overwrite existing re-profile.json")
-    sp.add_argument("--dry-run", action="store_true", help="Print detected profile without writing files")
+    sp.add_argument("--dry-run", action="store_true", help="Print profile without writing files")
 
     sp = sub.add_parser("index", help="Build or refresh SQLite static index + active adapters")
     sp.add_argument("--force", action="store_true", help="Force rebuild of PE and adapter indexes")

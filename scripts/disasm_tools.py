@@ -162,13 +162,17 @@ def disassemble_function(
                     if op0.imm > max_fwd_branch:
                         max_fwd_branch = op0.imm
 
-            # Resolve direct call/jmp targets
+            # Resolve direct call and external tail-jmp targets (skip intra-function jmp)
             if insn.mnemonic in ("call", "jmp") and insn.operands:
                 op0 = insn.operands[0]
                 if op0.type == X86_OP_IMM:
                     target_rva = op0.imm
-                    lbl = _lookup_symbol_label(conn, target_rva)
-                    notes.append(f"-> {lbl}" if lbl else f"-> sub_{target_rva:X}")
+                    is_internal_jmp = insn.mnemonic == "jmp" and any(
+                        s <= target_rva < e for s, e in spans
+                    )
+                    if not is_internal_jmp:
+                        lbl = _lookup_symbol_label(conn, target_rva)
+                        notes.append(f"-> {lbl}" if lbl else f"-> sub_{target_rva:X}")
 
             # Resolve RIP-relative references (strings, vtables, globals)
             for op in insn.operands:
@@ -362,6 +366,7 @@ def generate_unique_aob(
         raise ValueError(f"Cannot read code at RVA 0x{func_rva:X}")
 
     tokens: List[Optional[int]] = []
+    insn_ends: List[int] = []
     for insn in md.disasm(code, func_rva):
         if len(tokens) >= max_bytes:
             break
@@ -391,6 +396,7 @@ def generate_unique_aob(
 
         for i, b in enumerate(raw):
             tokens.append(None if i in wild_indices else b)
+        insn_ends.append(len(tokens))
 
     # Concatenate executable sections for uniqueness search
     exec_chunks = [
@@ -433,12 +439,14 @@ def generate_unique_aob(
                 pos = idx + 1
         return hits
 
-    chosen = tokens[:min_bytes]
+    # Advance strictly along complete instruction boundaries (never slice mid-instruction)
+    candidate_lens = [e for e in insn_ends if e >= min_bytes] or ([insn_ends[-1]] if insn_ends else [len(tokens)])
+    chosen = tokens[: candidate_lens[0]]
     matches = _count_matches(chosen)
-    cur_len = min_bytes
-    while matches != 1 and cur_len < len(tokens):
-        cur_len = min(cur_len + 8, len(tokens))
-        chosen = tokens[:cur_len]
+    for clen in candidate_lens[1:]:
+        if matches == 1:
+            break
+        chosen = tokens[:clen]
         matches = _count_matches(chosen)
 
     pat_str = " ".join("??" if b is None else f"{b:02X}" for b in chosen)

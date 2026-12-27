@@ -42,11 +42,11 @@ On a brand-new machine (or whenever `<SKILL_DIR>\.venv\Scripts\python.exe` does 
 
 1. Check if the current workspace root has `re-profile.json`.
    - If present, `game_re.py` loads the configured binaries, SDK roots, active adapters, and `.re-cache/` index automatically.
-   - If absent, **do not ask the user to hand-write JSON**. Automatically detect the engine and initialize the workspace in one step:
+   - If absent, **do not ask the user to hand-write JSON**. First inspect the game directory layout yourself (top-level folders, `Bin`/`Binaries`/`*_Data` DLLs/EXEs, asset packages, script folders) to accurately identify the engine (e.g., `unreal`, `unity-il2cpp`, `unity-mono`, `cryengine`, `creation`, `re-engine`, `native-cpp`) and primary binary, then initialize the workspace in one command:
      ```powershell
-     & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" init --game-dir "<installed-game-dir>" --index
+     & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" init --game-dir "<installed-game-dir>" --engine "<engine>" --main-binary "<relative-or-abs-bin>" --index
      ```
-     (Check [engine-playbooks.md](./references/engine-playbooks.md) for engine-specific notes on UE4/5, Unity Mono/IL2CPP, CryEngine, Creation Engine, and bare C++.)
+     (See [engine-playbooks.md](./references/engine-playbooks.md) for engine-specific workflows and optional tool recommendations.)
 2. **Workspace Adapter Discovery & Authoring Protocol (for game/engine-specific formats)**:
    - The core `game-re` repo stays adapter-free. Run `game_re.py adapters` to inspect adapters loaded from `<workspace>/.re-adapters/` (and optional gitignored `<SKILL_DIR>/local_adapters/`).
    - If the game uses engine-specific symbols, reflection SDKs, or archives (e.g., Address Library CSV, `.pak`/`.ba2`, Scaleform `.gfx`, Unity IL2CPP `script.json`, UE5 Dumper-7):
@@ -106,7 +106,7 @@ After in-game verification succeeds, append newly verified, reusable engine fact
 
 | Command | Purpose |
 |---|---|
-| `init --game-dir <dir> [--index]` | Auto-detect engine/binaries/SDK/PAKs and scaffold `re-profile.json` + `re-kb/` |
+| `init --game-dir <dir> --engine <e> [--main-binary <p>] [--index]` | Scaffold `re-profile.json` + `re-kb/` with agent-identified engine & binary |
 | `status` | Show active `re-profile.json`, index stats, active adapters, and installed tools |
 | `adapters` | List all loaded workspace (`.re-adapters/`) and local (`local_adapters/`) adapters |
 | `index [--force]` | Build/update SQLite index (PE + all matching adapters' `on_index` hooks) |
