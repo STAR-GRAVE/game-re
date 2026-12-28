@@ -25,6 +25,8 @@ COMMON_JDK_PARENTS = [
     r"C:\Program Files\Zulu",
 ]
 
+_GHIDRA_SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ghidra_scripts")
+
 
 def find_ghidra_headless(configured_dir: str = "") -> Optional[str]:
     """Locate analyzeHeadless.bat (Windows) or analyzeHeadless (POSIX)."""
@@ -174,6 +176,12 @@ def select_compatible_jdk(min_java: Optional[int] = None) -> Tuple[Optional[Tupl
     return None, jdks
 
 
+def ghidra_project_paths(cache_dir: str, binary_key: str) -> Tuple[str, str]:
+    proj_dir = os.path.abspath(os.path.join(cache_dir, "ghidra_proj"))
+    proj_name = f"re_{binary_key}"
+    return proj_dir, proj_name
+
+
 def has_ghidra_project(cache_dir: str, binary_key: str) -> bool:
     """Return True if a Ghidra headless project (.gpr) already exists for this binary."""
     proj_dir, proj_name = ghidra_project_paths(cache_dir, binary_key)
@@ -240,18 +248,17 @@ def _build_ghidra_env(
     mem = (
         f"{max_mem_gb}G"
         if max_mem_gb is not None
-        else (env.get("GHIDRA_HEADLESS_MAXMEM") or env.get("GHIDRA_MAXMEM") or f"{default_mem_gb}G")
+        else (
+            env.get("GHIDRA_HEADLESS_MAXMEM")
+            or env.get("GHIDRA_MAXMEM")
+            or env.get("MAXMEM")
+            or f"{default_mem_gb}G"
+        )
     )
     env["GHIDRA_HEADLESS_MAXMEM"] = mem
     env["GHIDRA_MAXMEM"] = mem
     env["MAXMEM"] = mem
     return env
-
-
-def ghidra_project_paths(cache_dir: str, binary_key: str) -> Tuple[str, str]:
-    proj_dir = os.path.abspath(os.path.join(cache_dir, "ghidra_proj"))
-    proj_name = f"re_{binary_key}"
-    return proj_dir, proj_name
 
 
 def init_ghidra_project(
@@ -265,7 +272,6 @@ def init_ghidra_project(
     proj_dir, proj_name = ghidra_project_paths(cache_dir, binary_key)
     env = _build_ghidra_env(headless_bin, max_mem_gb=max_mem_gb, default_mem_gb=8)
     os.makedirs(proj_dir, exist_ok=True)
-    script_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ghidra_scripts")
     cmd = [
         headless_bin,
         proj_dir,
@@ -274,7 +280,7 @@ def init_ghidra_project(
         os.path.abspath(binary_path),
         "-overwrite",
         "-scriptPath",
-        script_dir,
+        _GHIDRA_SCRIPTS_DIR,
         "-preScript",
         "ConfigureAnalysis.java",
         "-analysisTimeoutPerFile",
@@ -313,7 +319,6 @@ def decompile_rvas(
                 f"Ghidra project not initialized at {gpr}. Run `game_re.py ghidra-init` first."
             )
         env = _build_ghidra_env(headless_bin, default_mem_gb=4)
-        script_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ghidra_scripts")
         rva_arg = ",".join(f"0x{r:X}" for r in missing)
         prog_name = os.path.basename(binary_path)
         cmd = [
@@ -322,9 +327,10 @@ def decompile_rvas(
             proj_name,
             "-process",
             prog_name,
+            "-readOnly",
             "-noanalysis",
             "-scriptPath",
-            script_dir,
+            _GHIDRA_SCRIPTS_DIR,
             "-postScript",
             "DecompileFunctions.java",
             dec_dir,
