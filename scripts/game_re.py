@@ -48,14 +48,14 @@ def find_profile(explicit: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
         p = os.path.abspath(explicit)
         if not os.path.isfile(p):
             raise FileNotFoundError(f"Profile not found: {p}")
-        with open(p, "r", encoding="utf-8") as f:
+        with open(p, "r", encoding="utf-8-sig") as f:
             return os.path.dirname(p), json.load(f)
 
     cur = os.path.abspath(os.getcwd())
     while True:
         cand = os.path.join(cur, "re-profile.json")
         if os.path.isfile(cand):
-            with open(cand, "r", encoding="utf-8") as f:
+            with open(cand, "r", encoding="utf-8-sig") as f:
                 return cur, json.load(f)
         parent = os.path.dirname(cur)
         if parent == cur:
