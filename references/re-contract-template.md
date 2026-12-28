@@ -1,6 +1,6 @@
 # Reverse Engineering Contract Template
 
-Fill this out at the end of **Phase 2** before writing mod business logic.
+Fill this out at the end of **Phase 3 (Closure Audit)** and present it to the user in **Phase 4 (HARD STOP)** before writing mod business logic.
 
 ---
 
@@ -9,11 +9,11 @@ Fill this out at the end of **Phase 2** before writing mod business logic.
 - **Game / Binary Version**: `<game & binary hash/version>`
 - **Subsystems Touched**: `<C++ classes, UI/SWF, Data/XML>`
 
-## 2. Target Interfaces & Hooks
+## 2. Target Interfaces, Calls & Hooks
 
-| Symbol / Role | Binary | RVA | Stable ID / AOB | Signature & Calling Conv | Purpose | Status |
+| Symbol / Role | Binary | RVA | Stable ID / AOB | Signature & Calling Conv | Purpose (Hook / Read-Only Call) | Status |
 |---|---|---|---|---|---|---|
-| `C_Foo::Start` | `Game.dll` | `0x...` | `Symbol ID / 48 89 5C ...` | `bool(__fastcall*)(void*, int)` | Entry hook | `[VERIFIED]` |
+| `C_Foo::Start` | `Game.dll` | `0x...` | `Symbol ID / 48 89 5C ...` | `bool(__fastcall*)(void*, int)` | Entry hook / Read-only call | `[VERIFIED]` |
 
 ## 3. Class Layout & Multiple Inheritance
 - Primary class: `C_Foo` (vtable `0x...`)
@@ -40,11 +40,12 @@ stateDiagram-v2
 - **Abnormal / Save-Load / Level Unload**: `<how pointers/state reset safely>`
 
 ## 5. Caller & Callee Boundary Audit
-- **All Callers of Hooked Functions**:
+- **All Callers of Hooked Functions** *(or native call-site verification for read-only calls)*:
   - `<caller 1>` -> target flow? (Yes/No, filter rule)
   - `<caller 2>` -> non-target flow (e.g., cutscene/reading) -> **MUST PASS THROUGH**
-- **Suppressed Original Callees & Side Effects**:
+- **Suppressed / Invoked Callees & Side Effects**:
   - When bypassing `<orig fn>`, confirm whether `<lock/input/UI/audio cleanup>` still needs to run.
+  - When calling a read-only engine helper, confirm whether its callees mutate state or recalculate lazy fields.
 
 ## 6. Threading & Safety
 - Hook thread(s): `<Main / Render / Job>`

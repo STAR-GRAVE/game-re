@@ -1,6 +1,6 @@
 # Engine-Specific Reverse Engineering Playbooks
 
-Use this guide in **Phase 0** to choose the right discovery layers and workspace `.re-adapters/` for any PC game engine.
+Use this guide in **Phase 1** to choose the right discovery layers and workspace `.re-adapters/` for any PC game engine.
 
 ---
 
@@ -42,7 +42,7 @@ Use this guide in **Phase 0** to choose the right discovery layers and workspace
 - **Detection**: `<Game>_Data/Managed/Assembly-CSharp.dll` exists.
 - **Workflow**:
   - Skip x64 binary RE for managed game logic; decompile `Assembly-CSharp.dll` with `ilspycmd` (and mod via BepInEx + Harmony).
-  - Still apply **Phase 2 Closure Checks** (state machines, all callers, scene unload) and `re-kb/` documentation.
+  - Still apply **Phase 3 Closure Checks** (state machines, all callers, scene unload) and `re-kb/` documentation.
 
 ### 3b. Unity IL2CPP
 - **Detection**: `GameAssembly.dll` + `<Game>_Data/il2cpp_data/Metadata/global-metadata.dat`.
@@ -79,7 +79,7 @@ Use this guide in **Phase 0** to choose the right discovery layers and workspace
   "game": "MyGame",
   "engine": "native-cpp",
   "game_dir": "D:/Games/MyGame",
-  "cache_dir": ".re-cache",
+  "cache_dir": "re-cache",
   "kb_dir": "re-kb",
   "binaries": {
     "Game": {

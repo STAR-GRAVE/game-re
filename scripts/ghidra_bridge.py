@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 COMMON_GHIDRA_SEARCH = [
@@ -15,6 +16,13 @@ COMMON_GHIDRA_SEARCH = [
     r"C:\ghidra",
     r"D:\ghidra",
     r"E:\ghidra",
+]
+
+COMMON_JDK_PARENTS = [
+    r"C:\Program Files\Eclipse Adoptium",
+    r"C:\Program Files\Java",
+    r"C:\Program Files\Microsoft",
+    r"C:\Program Files\Zulu",
 ]
 
 
@@ -44,16 +52,170 @@ def find_ghidra_headless(configured_dir: str = "") -> Optional[str]:
             p = os.path.join(base, rel)
             if os.path.isfile(p):
                 return p
-        # Also check versioned child folders like E:\Tools\ghidra_11.2_PUBLIC
+        # Also check versioned child folders like E:\Tools\ghidra_12.2_PUBLIC
         try:
-            for entry in os.listdir(base):
+            for entry in sorted(os.listdir(base), reverse=True):
                 if entry.lower().startswith("ghidra"):
-                    p = os.path.join(base, entry, "support", "analyzeHeadless.bat")
-                    if os.path.isfile(p):
-                        return p
+                    for rel in (
+                        os.path.join("support", "analyzeHeadless.bat"),
+                        os.path.join("support", "analyzeHeadless"),
+                    ):
+                        p = os.path.join(base, entry, rel)
+                        if os.path.isfile(p):
+                            return p
         except OSError:
             pass
     return None
+
+
+def get_ghidra_root(headless_bin: str) -> str:
+    """Resolve the Ghidra installation root from analyzeHeadless(.bat)."""
+    parent = os.path.dirname(os.path.abspath(headless_bin))
+    return os.path.dirname(parent) if os.path.basename(parent).lower() == "support" else parent
+
+
+def get_ghidra_requirements(headless_bin: str) -> Tuple[Optional[str], Optional[int]]:
+    """Return (ghidra_version, min_java_major) parsed from Ghidra/application.properties."""
+    app_props = os.path.join(get_ghidra_root(headless_bin), "Ghidra", "application.properties")
+    version: Optional[str] = None
+    min_java: Optional[int] = None
+    if not os.path.isfile(app_props):
+        return version, min_java
+    try:
+        with open(app_props, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = (p.strip() for p in line.split("=", 1))
+                if k == "application.version":
+                    version = v
+                elif k == "application.java.min":
+                    m = re.search(r"(\d+)", v)
+                    if m:
+                        min_java = int(m.group(1))
+    except OSError:
+        pass
+    return version, min_java
+
+
+def _probe_java_bin(java_bin: str) -> Optional[int]:
+    """Run `java -version` and return the major JDK version."""
+    if not java_bin or not os.path.isfile(java_bin):
+        return None
+    try:
+        proc = subprocess.run(
+            [java_bin, "-version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r'version\s+"(\d+)(?:\.(\d+))?', (proc.stderr or "") + "\n" + (proc.stdout or ""))
+    if not m:
+        return None
+    first, second = int(m.group(1)), int(m.group(2) or 0)
+    return second if first == 1 and second > 0 else first
+
+
+def find_java_installations() -> List[Tuple[int, str]]:
+    """Discover installed JDKs as [(major, java_home)] sorted newest-first."""
+    exe_name = "java.exe" if os.name == "nt" else "java"
+    cand_bins: List[str] = []
+
+    env_home = os.environ.get("JAVA_HOME", "")
+    if env_home:
+        cand_bins.append(os.path.join(env_home, "bin", exe_name))
+
+    which_java = shutil.which("java")
+    if which_java:
+        cand_bins.append(which_java)
+
+    if os.name == "nt":
+        for parent in COMMON_JDK_PARENTS:
+            if not os.path.isdir(parent):
+                continue
+            try:
+                for entry in os.listdir(parent):
+                    cand_bins.append(os.path.join(parent, entry, "bin", exe_name))
+            except OSError:
+                pass
+
+    seen_homes: set[str] = set()
+    found: List[Tuple[int, str]] = []
+    for jbin in cand_bins:
+        abs_bin = os.path.abspath(jbin)
+        home = os.path.dirname(os.path.dirname(abs_bin))
+        norm = os.path.normcase(home)
+        if norm in seen_homes:
+            continue
+        major = _probe_java_bin(abs_bin)
+        if major is not None:
+            seen_homes.add(norm)
+            found.append((major, home))
+
+    found.sort(key=lambda item: item[0], reverse=True)
+    return found
+
+
+def select_compatible_jdk(min_java: Optional[int] = None) -> Tuple[Optional[Tuple[int, str]], List[Tuple[int, str]]]:
+    """Return (best_matching_jdk_or_None, all_discovered_jdks)."""
+    jdks = find_java_installations()
+    if not jdks:
+        return None, []
+    if min_java is None:
+        return jdks[0], jdks
+    for jdk in jdks:
+        if jdk[0] >= min_java:
+            return jdk, jdks
+    return None, jdks
+
+
+def format_tool_status(configured_dir: str = "") -> Tuple[Optional[str], str, str]:
+    """Return (headless_bin, ghidra_status_str, jdk_status_str) for status/bootstrap output."""
+    ghidra = find_ghidra_headless(configured_dir)
+    if ghidra:
+        gver, min_java = get_ghidra_requirements(ghidra)
+        chosen, all_jdks = select_compatible_jdk(min_java)
+        ver_tag = f" (v{gver}, requires JDK {min_java}+)" if gver and min_java else (f" (v{gver})" if gver else "")
+        ghidra_str = f"{ghidra}{ver_tag}"
+        if chosen:
+            jdk_str = f"JDK {chosen[0]} ({chosen[1]}) [OK]"
+        else:
+            found = ", ".join(f"JDK {m}" for m, _ in all_jdks) if all_jdks else "none"
+            req = f"JDK {min_java}+" if min_java else "JDK"
+            jdk_str = f"INCOMPATIBLE (detected: {found}; Ghidra requires {req})"
+        return ghidra, ghidra_str, jdk_str
+
+    _, all_jdks = select_compatible_jdk(None)
+    jdk_str = f"JDK {all_jdks[0][0]} ({all_jdks[0][1]})" if all_jdks else "not installed"
+    return None, "not installed (optional, see references/tools-setup.md)", jdk_str
+
+
+def _build_ghidra_env(headless_bin: str, max_mem_gb: Optional[int] = None) -> Dict[str, str]:
+    """Validate JDK compatibility for Ghidra and build a ready subprocess environment."""
+    ghidra_ver, min_java = get_ghidra_requirements(headless_bin)
+    chosen, all_jdks = select_compatible_jdk(min_java)
+    if chosen is None:
+        found = ", ".join(f"JDK {m} ({h})" for m, h in all_jdks) if all_jdks else "none found"
+        req = f"JDK {min_java}+" if min_java else "a 64-bit JDK"
+        ver = f"Ghidra {ghidra_ver}" if ghidra_ver else "Installed Ghidra"
+        install_hint = f"winget install --id EclipseAdoptium.Temurin.{min_java or 25}.JDK -e"
+        raise RuntimeError(
+            f"{ver} requires {req}, but no compatible JDK was found (detected: {found}).\n"
+            f"Install with: {install_hint}"
+        )
+
+    env = os.environ.copy()
+    _, java_home = chosen
+    env["JAVA_HOME"] = java_home
+    env["PATH"] = os.path.join(java_home, "bin") + os.pathsep + env.get("PATH", "")
+    env.setdefault("GHIDRA_HOME", get_ghidra_root(headless_bin))
+    if max_mem_gb is not None:
+        env.setdefault("MAXMEM", f"{max_mem_gb}G")
+    return env
 
 
 def ghidra_project_paths(cache_dir: str, binary_key: str) -> Tuple[str, str]:
@@ -71,6 +233,7 @@ def init_ghidra_project(
 ) -> int:
     """Import and analyze a binary once into a persistent headless Ghidra project."""
     proj_dir, proj_name = ghidra_project_paths(cache_dir, binary_key)
+    env = _build_ghidra_env(headless_bin, max_mem_gb=max_mem_gb)
     os.makedirs(proj_dir, exist_ok=True)
     cmd = [
         headless_bin,
@@ -82,10 +245,9 @@ def init_ghidra_project(
         "-analysisTimeoutPerFile",
         "7200",
     ]
-    env = os.environ.copy()
-    env.setdefault("MAXMEM", f"{max_mem_gb}G")
-    print(f"[ghidra] Running: {' '.join(cmd)}")
-    proc = subprocess.run(cmd, env=env)
+    print(f"[ghidra] JAVA_HOME: {env['JAVA_HOME']}")
+    print(f"[ghidra] Running  : {' '.join(cmd)}")
+    proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL)
     return proc.returncode
 
 
@@ -109,6 +271,7 @@ def decompile_rvas(
             missing.append(rva)
 
     if missing:
+        env = _build_ghidra_env(headless_bin)
         gpr = os.path.join(proj_dir, f"{proj_name}.gpr")
         if not os.path.isfile(gpr):
             raise RuntimeError(
@@ -131,7 +294,7 @@ def decompile_rvas(
             dec_dir,
             rva_arg,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Ghidra decompile failed (exit {proc.returncode}):\n{proc.stderr[-1500:]}"

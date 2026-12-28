@@ -54,14 +54,13 @@ if (-not (Test-Path $VenvPython)) {
 & $VenvPython -c "import capstone, sqlite3; print('Core deps  : OK (capstone=' + capstone.__version__ + ')')"
 
 Write-Host "`n--- Optional External Tools ---" -ForegroundColor Cyan
-$java = Get-Command java -ErrorAction SilentlyContinue
-Write-Host ("JDK (java) : " + $(if ($java) { $java.Source } else { "not installed (only needed for Ghidra)" }))
-
-$ghidra = $env:GHIDRA_HOME
-if (-not $ghidra) {
-    $ghidraCmd = Get-Command analyzeHeadless.bat -ErrorAction SilentlyContinue
-    if ($ghidraCmd) { $ghidra = $ghidraCmd.Source }
-}
-Write-Host ("Ghidra     : " + $(if ($ghidra) { $ghidra } else { "not installed (optional C decompiler; see references/tools-setup.md)" }))
+& $VenvPython -c @"
+import sys
+sys.path.insert(0, r'$SkillRoot\scripts')
+from ghidra_bridge import format_tool_status
+_, ghidra_str, jdk_str = format_tool_status()
+print(f'Ghidra     : {ghidra_str}')
+print(f'JDK (java) : {jdk_str}')
+"@
 
 Write-Host "`nBootstrap complete! Ready to run game_re.py." -ForegroundColor Green

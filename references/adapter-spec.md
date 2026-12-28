@@ -64,8 +64,43 @@ Each adapter is responsible for creating its own tables (`CREATE TABLE IF NOT EX
 | Data Kind | Table Convention | Effect |
 |---|---|---|
 | Function / Method names by RVA (Il2CppDumper, Cpp2IL, PDB, MAP, UE SDK) | `INSERT OR IGNORE INTO functions(begin_rva, end_rva, size, name) VALUES (rva, rva + 1, 0, name)` followed by `UPDATE functions SET name = ? WHERE begin_rva = ?` | Annotates both `.pdata` functions and **leaf (no-`.pdata`) functions** in `disasm`, `func`, `callers`, `callees` |
-| Optional Stable Symbol IDs (KCSE, SKSE, SFSE) | Create & populate `address_lib(id, rva, name, kind, extra)` | Core auto-detects table presence to resolve numeric IDs and annotate calls |
+| Optional Stable Symbol IDs (KCSE, SKSE, SFSE) | Create & populate `address_lib(id, rva, name, kind, extra)` | Core auto-detects table presence to resolve numeric IDs (`id:123` / `123`) and annotate calls |
 | Custom archives / assets (`.pak`, `.bsa`, `.ba2`, `.utoc`) | Create adapter-owned table (e.g. `pak_files`) | Automatically counted in `game_re.py status` and queried by adapter CLI commands |
+
+### Exact Schemas & Incremental Skip Pattern
+
+Core `game_re.py` queries `address_lib` directly with `SELECT rva FROM address_lib WHERE id = ?` and `SELECT id, name FROM address_lib WHERE rva = ?`. Use this exact schema and incremental `meta` signature check in `on_index`:
+
+```sql
+CREATE TABLE IF NOT EXISTS address_lib (
+    id INTEGER PRIMARY KEY,
+    rva INTEGER,
+    name TEXT,
+    kind TEXT,
+    extra TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_address_lib_rva ON address_lib(rva);
+
+-- Example archive table (adapter-owned):
+CREATE TABLE IF NOT EXISTS pak_files (
+    pak TEXT NOT NULL,
+    entry TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    PRIMARY KEY (pak, entry)
+);
+CREATE INDEX IF NOT EXISTS idx_pak_files_entry ON pak_files(entry);
+```
+
+```python
+# Incremental skip pattern inside on_index(db_path, profile, workspace, bin_key, verbose=True, force=False):
+sig_key = "adapter_sig_<name>"
+row = conn.execute("SELECT value FROM meta WHERE key = ?", (sig_key,)).fetchone()
+if not force and row and row[0] == current_sig:
+    return
+# ... rebuild table ...
+conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (sig_key, current_sig))
+conn.commit()
+```
 
 ## 3. Common Engine Adapter Blueprints
 

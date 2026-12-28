@@ -27,7 +27,13 @@ from disasm_tools import (
     generate_unique_aob,
     has_table,
 )
-from ghidra_bridge import decompile_rvas, find_ghidra_headless, init_ghidra_project
+from ghidra_bridge import (
+    decompile_rvas,
+    find_ghidra_headless,
+    format_tool_status,
+    get_ghidra_root,
+    init_ghidra_project,
+)
 from pe_engine import PEImage, build_pe_index
 
 
@@ -73,7 +79,7 @@ def select_binary(
 
 
 def get_cache_dir(profile: Dict[str, Any], workspace: str) -> str:
-    raw = profile.get("cache_dir", ".re-cache")
+    raw = profile.get("cache_dir", "re-cache")
     return raw if os.path.isabs(raw) else os.path.join(workspace, raw)
 
 
@@ -297,7 +303,7 @@ def _detect_game_layout(
     sdk_dirs: List[str] = []
     for dirpath, dirnames, _ in os.walk(workspace):
         rel = os.path.relpath(dirpath, workspace).replace("\\", "/")
-        if rel.startswith((".re-cache", ".re-adapters", ".git", "build", "dist", "deps/vcpkg")) or rel.count("/") > 3:
+        if rel.startswith(("re-cache", ".re-adapters", ".git", "build", "dist", "deps/vcpkg")) or rel.count("/") > 3:
             dirnames[:] = []
             continue
         if os.path.basename(dirpath).lower() == "include" and any(
@@ -305,11 +311,14 @@ def _detect_game_layout(
         ):
             sdk_dirs.append(rel)
 
+    detected_ghidra = find_ghidra_headless()
+    ghidra_dir = get_ghidra_root(detected_ghidra).replace("\\", "/") if detected_ghidra else ""
+
     return {
         "game": game_name,
         "engine": engine,
         "game_dir": gdir.replace("\\", "/"),
-        "cache_dir": ".re-cache",
+        "cache_dir": "re-cache",
         "kb_dir": "re-kb",
         "binaries": (
             {primary_key: {"path": primary_path.replace("\\", "/"), "default": True}}
@@ -317,13 +326,38 @@ def _detect_game_layout(
             else {}
         ),
         "sdk_dirs": sdk_dirs,
-        "tools": {"ghidra_dir": ""},
+        "tools": {"ghidra_dir": ghidra_dir},
     }
 
 
 # ---------------------------------------------------------------------------
 # Core subcommand handlers
 # ---------------------------------------------------------------------------
+
+
+_NATIVE_GHIDRA_ENGINES = ("cryengine", "unreal", "unity-il2cpp", "creation", "native-cpp")
+_ADAPTER_SUGGEST_ENGINES = ("cryengine", "creation", "unity-il2cpp", "unreal")
+
+_CLASS_RANK_ORDER = (
+    "CASE "
+    "WHEN LOWER(c.demangled) = LOWER(?) THEN 0 "
+    "WHEN LOWER(c.demangled) LIKE LOWER(?) THEN 1 "
+    "ELSE 2 END ASC"
+)
+
+
+def _print_tool_guardrails(engine: str, has_ghidra: bool, has_adapters: Optional[bool] = None) -> None:
+    eng = (engine or "").lower()
+    if not has_ghidra and eng in _NATIVE_GHIDRA_ENGINES:
+        print(
+            "[ACTION REQUIRED] Ghidra is not installed. Per Phase 1 Missing Static RE Tool Policy, "
+            "pause and ask the user whether to install Ghidra before falling back to Capstone-only."
+        )
+    if has_adapters is False and eng in _ADAPTER_SUGGEST_ENGINES:
+        print(
+            "[HINT] No active workspace adapters in .re-adapters/. "
+            "Consider adding engine adapters (see references/adapter-spec.md)."
+        )
 
 
 def cmd_init(args: argparse.Namespace) -> None:
@@ -375,6 +409,8 @@ def cmd_init(args: argparse.Namespace) -> None:
     if args.index and prof["binaries"] and prof["engine"] != "unity-mono":
         cmd_index(argparse.Namespace(profile=prof_path, binary=None, force=False, skip=""))
 
+    _print_tool_guardrails(prof.get("engine", ""), bool((prof.get("tools") or {}).get("ghidra_dir")))
+
 
 def cmd_adapters(args: argparse.Namespace) -> None:
     ws, prof = None, None
@@ -419,8 +455,9 @@ def cmd_status(args: argparse.Namespace) -> None:
     ]
     print(f"Adapters  : {', '.join(active) if active else 'none (PE core only)'}")
 
-    ghidra = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
-    print(f"Ghidra    : {ghidra or 'not installed (optional, see references/tools-setup.md)'}")
+    ghidra, ghidra_str, jdk_str = format_tool_status((prof.get("tools") or {}).get("ghidra_dir", ""))
+    print(f"Ghidra    : {ghidra_str}")
+    print(f"JDK       : {jdk_str}")
 
     if os.path.isfile(db_path):
         conn = sqlite3.connect(db_path)
@@ -439,6 +476,8 @@ def cmd_status(args: argparse.Namespace) -> None:
         print("Stats     : " + ", ".join(f"{k}={v:,}" for k, v in counts.items()))
     else:
         print("Index DB  : NOT BUILT (run `game_re.py index`)")
+
+    _print_tool_guardrails(prof.get("engine", ""), bool(ghidra), has_adapters=bool(active))
 
 
 def cmd_index(args: argparse.Namespace) -> None:
@@ -483,12 +522,20 @@ def cmd_class(args: argparse.Namespace) -> None:
             if args.all
             else "AND c.demangled NOT LIKE 'std::%_Ref_count%' "
         )
+        suffix_pat = f"%::{args.query}"
+        if args.exact:
+            where_clause = "(LOWER(c.demangled) = LOWER(?) OR LOWER(c.demangled) LIKE LOWER(?))"
+            where_params: Tuple[Any, ...] = (args.query, suffix_pat)
+        else:
+            where_clause = "(c.demangled LIKE ? OR c.mangled LIKE ?)"
+            where_params = (f"%{args.query}%", f"%{args.query}%")
+
         rows = conn.execute(
             "SELECT c.id, c.demangled, COUNT(v.vtable_rva) AS vcnt "
             "FROM rtti_classes c LEFT JOIN vtables v ON v.class_id = c.id "
-            f"WHERE (c.demangled LIKE ? OR c.mangled LIKE ?) {wrapper_filter}"
-            "GROUP BY c.id ORDER BY vcnt DESC, LENGTH(c.demangled) ASC LIMIT ?",
-            (f"%{args.query}%", f"%{args.query}%", args.limit),
+            f"WHERE {where_clause} {wrapper_filter}"
+            f"GROUP BY c.id ORDER BY {_CLASS_RANK_ORDER}, LENGTH(c.demangled) ASC, vcnt DESC LIMIT ?",
+            (*where_params, args.query, suffix_pat, args.limit),
         ).fetchall()
         if not rows:
             print(f"No RTTI classes matching '{args.query}'.")
@@ -533,11 +580,12 @@ def cmd_vtable(args: argparse.Namespace) -> None:
                 (resolve_rva(conn, args.target),),
             ).fetchall()
         else:
+            suffix_pat = f"%::{args.target}"
             vt_rows = conn.execute(
                 "SELECT v.vtable_rva, c.demangled, v.subobject_offset, v.entry_count "
                 "FROM vtables v JOIN rtti_classes c ON c.id = v.class_id "
-                "WHERE c.demangled LIKE ? ORDER BY LENGTH(c.demangled), v.subobject_offset LIMIT 8",
-                (f"%{args.target}%",),
+                f"WHERE c.demangled LIKE ? ORDER BY {_CLASS_RANK_ORDER}, LENGTH(c.demangled), v.subobject_offset LIMIT 8",
+                (f"%{args.target}%", args.target, suffix_pat),
             ).fetchall()
 
         if not vt_rows:
@@ -557,11 +605,12 @@ def cmd_vtable_xrefs(args: argparse.Namespace) -> None:
         if args.target.lower().startswith("0x"):
             vts = [(resolve_rva(conn, args.target), args.target, 0)]
         else:
+            suffix_pat = f"%::{args.target}"
             vts = conn.execute(
                 "SELECT v.vtable_rva, c.demangled, v.subobject_offset "
                 "FROM vtables v JOIN rtti_classes c ON c.id = v.class_id "
-                "WHERE c.demangled LIKE ? ORDER BY LENGTH(c.demangled), v.subobject_offset LIMIT 6",
-                (f"%{args.target}%",),
+                f"WHERE c.demangled LIKE ? ORDER BY {_CLASS_RANK_ORDER}, LENGTH(c.demangled), v.subobject_offset LIMIT 6",
+                (f"%{args.target}%", args.target, suffix_pat),
             ).fetchall()
         for vt_rva, cls_name, sub_off in vts:
             refs = conn.execute(
@@ -710,6 +759,20 @@ def _cmd_graph(args: argparse.Namespace, direction: str) -> None:
                 if shown >= args.limit:
                     break
 
+        if direction == "callers" and shown == 0:
+            vslots = conn.execute(
+                "SELECT c.demangled, v.subobject_offset, v.vtable_rva, e.slot "
+                "FROM vtable_entries e "
+                "JOIN vtables v ON v.vtable_rva = e.vtable_rva "
+                "JOIN rtti_classes c ON c.id = v.class_id "
+                "WHERE e.func_rva = ? LIMIT 6",
+                (root,),
+            ).fetchall()
+            if vslots:
+                print("  (no direct call xrefs; virtual method — callers typically dispatch indirectly via vtable:)")
+                for cname, sub_off, vt_rva, slot in vslots:
+                    print(f"    {cname} (+0x{sub_off:X}) vtable 0x{vt_rva:X} slot [{slot}] (+0x{slot * 8:X})")
+
 
 def cmd_disasm(args: argparse.Namespace) -> None:
     with _open_session(args) as (_, _, _, bin_path, conn):
@@ -738,14 +801,14 @@ def cmd_fields(args: argparse.Namespace) -> None:
                     seen_rvas.add(rva)
                     func_items.append((rva, f"0x{rva:X}", 0))
             else:
+                suffix_pat = f"%::{tok}"
                 rows = conn.execute(
                     "SELECT e.func_rva, c.demangled, v.subobject_offset, e.slot "
                     "FROM vtables v "
                     "JOIN rtti_classes c ON c.id = v.class_id "
                     "JOIN vtable_entries e ON e.vtable_rva = v.vtable_rva "
-                    "WHERE c.demangled LIKE ? "
-                    "ORDER BY LENGTH(c.demangled), v.subobject_offset, e.slot",
-                    (f"%{tok}%",),
+                    f"WHERE c.demangled LIKE ? ORDER BY {_CLASS_RANK_ORDER}, LENGTH(c.demangled), v.subobject_offset, e.slot",
+                    (f"%{tok}%", tok, suffix_pat),
                 ).fetchall()
                 if not rows:
                     print(f"Warning: no RTTI vtable functions found for '{tok}'")
@@ -913,6 +976,7 @@ def build_parser(workspace: Optional[str]) -> argparse.ArgumentParser:
     sp = sub.add_parser("class", help="Search MSVC RTTI classes, inheritance, and vtables")
     sp.add_argument("query")
     sp.add_argument("--detail", "-d", action="store_true")
+    sp.add_argument("--exact", "-e", action="store_true", help="Match exact class name (or trailing ::ClassName)")
     sp.add_argument("--all", action="store_true", help="Include std::_Ref_count wrapper classes")
     sp.add_argument("--limit", type=int, default=20)
 
