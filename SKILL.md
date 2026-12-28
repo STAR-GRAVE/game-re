@@ -47,13 +47,16 @@ On a brand-new machine (or whenever `<SKILL_DIR>\.venv\Scripts\python.exe` does 
      & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" init --game-dir "<installed-game-dir>" --engine "<engine>" --main-binary "<relative-or-abs-bin>" --index
      ```
      (See [engine-playbooks.md](./references/engine-playbooks.md) for engine-specific workflows and optional tool recommendations.)
-2. **Workspace Adapter Discovery & Authoring Protocol (for game/engine-specific formats)**:
+2. **Early Anti-Cheat & Packer/DRM Check**:
+   - While inspecting the game directory (and right after `index`/`status`), watch for **anti-cheat runtimes** (e.g., `EasyAntiCheat`, `BattlEye`, `Vanguard`) or **heavy packing/DRM** (e.g., abnormally large protection sections, encrypted `.text`, near-zero valid RTTI/strings/disassembly).
+   - If detected, **warn the user immediately** before spending time on deep binary RE or proposing runtime hooks/probes — confirm whether to target an official offline/anti-cheat-disabled mode, pivot to data/asset-only modding, or stop. Never attempt to bypass DRM or anti-cheat.
+3. **Workspace Adapter Discovery & Authoring Protocol (for game/engine-specific formats)**:
    - The core `game-re` repo stays adapter-free. Run `game_re.py adapters` to inspect adapters loaded from `<workspace>/.re-adapters/` (and optional gitignored `<SKILL_DIR>/local_adapters/`).
    - If the game uses engine-specific symbols, reflection SDKs, or archives (e.g., Address Library CSV, `.pak`/`.ba2`, Scaleform `.gfx`, Unity IL2CPP `script.json`, UE5 Dumper-7):
      1. Read [adapter-spec.md](./references/adapter-spec.md).
      2. Create a self-contained adapter in `<workspace>/.re-adapters/<format>.py` implementing `ADAPTER_META`, `matches`, `on_index`, and/or `register_cli`.
      3. `game_re.py` auto-discovers it with zero edits to the core skill; run `game_re.py index` to enrich SQLite (e.g. `functions.name` or adapter-owned tables).
-3. Always check `<workspace>/re-kb/` **before** reversing anything from scratch.
+4. Always check `<workspace>/re-kb/` **before** reversing anything from scratch.
 
 ## Phase 1: Four-Source Parallel Discovery
 
