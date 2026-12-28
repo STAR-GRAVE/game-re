@@ -58,7 +58,7 @@ Write-Host "`n--- Optional External Tools ---" -ForegroundColor Cyan
 import sys
 sys.path.insert(0, r'$SkillRoot\scripts')
 from ghidra_bridge import format_tool_status
-_, ghidra_str, jdk_str = format_tool_status()
+_, _, ghidra_str, jdk_str = format_tool_status()
 print(f'Ghidra     : {ghidra_str}')
 print(f'JDK (java) : {jdk_str}')
 "@

@@ -32,6 +32,7 @@ from ghidra_bridge import (
     find_ghidra_headless,
     format_tool_status,
     get_ghidra_root,
+    has_ghidra_project,
     init_ghidra_project,
 )
 from pe_engine import PEImage, build_pe_index
@@ -346,13 +347,24 @@ _CLASS_RANK_ORDER = (
 )
 
 
-def _print_tool_guardrails(engine: str, has_ghidra: bool, has_adapters: Optional[bool] = None) -> None:
+def _print_tool_guardrails(
+    engine: str,
+    has_ghidra: bool,
+    ghidra_proj_ready: Optional[bool] = None,
+    has_adapters: Optional[bool] = None,
+) -> None:
     eng = (engine or "").lower()
-    if not has_ghidra and eng in _NATIVE_GHIDRA_ENGINES:
-        print(
-            "[ACTION REQUIRED] Ghidra is not installed. Per Phase 1 Missing Static RE Tool Policy, "
-            "pause and ask the user whether to install Ghidra before falling back to Capstone-only."
-        )
+    if eng in _NATIVE_GHIDRA_ENGINES:
+        if not has_ghidra:
+            print(
+                "[ACTION REQUIRED] Ghidra is not installed. Per Phase 1.4, "
+                "pause and ask the user whether to install Ghidra before falling back to Capstone-only."
+            )
+        elif ghidra_proj_ready is False:
+            print(
+                "[ACTION REQUIRED] Ghidra project is NOT initialized for this binary. Per Phase 1.4, "
+                "pause and ask the user (1: background init + continue, 2: wait for init, 3: skip init for now, 4: other)."
+            )
     if has_adapters is False and eng in _ADAPTER_SUGGEST_ENGINES:
         print(
             "[HINT] No active workspace adapters in .re-adapters/. "
@@ -377,6 +389,9 @@ def cmd_init(args: argparse.Namespace) -> None:
         print(f"[init] Primary binary  : [{k}] {v['path']}")
     if prof["sdk_dirs"]:
         print(f"[init] SDK dirs        : {', '.join(prof['sdk_dirs'])}")
+    ghidra_dir = (prof.get("tools") or {}).get("ghidra_dir", "")
+    if ghidra_dir:
+        print(f"[init] Ghidra          : {ghidra_dir}")
 
     if args.dry_run:
         print("\n[init] Dry-run profile preview:")
@@ -409,7 +424,9 @@ def cmd_init(args: argparse.Namespace) -> None:
     if args.index and prof["binaries"] and prof["engine"] != "unity-mono":
         cmd_index(argparse.Namespace(profile=prof_path, binary=None, force=False, skip=""))
 
-    _print_tool_guardrails(prof.get("engine", ""), bool((prof.get("tools") or {}).get("ghidra_dir")))
+    first_key = next(iter(prof["binaries"]), None)
+    proj_ready = has_ghidra_project(get_cache_dir(prof, ws), first_key) if (ghidra_dir and first_key) else None
+    _print_tool_guardrails(prof.get("engine", ""), bool(ghidra_dir), ghidra_proj_ready=proj_ready)
 
 
 def cmd_adapters(args: argparse.Namespace) -> None:
@@ -455,7 +472,12 @@ def cmd_status(args: argparse.Namespace) -> None:
     ]
     print(f"Adapters  : {', '.join(active) if active else 'none (PE core only)'}")
 
-    ghidra, ghidra_str, jdk_str = format_tool_status((prof.get("tools") or {}).get("ghidra_dir", ""))
+    cache_dir = get_cache_dir(prof, ws)
+    ghidra, proj_ready, ghidra_str, jdk_str = format_tool_status(
+        (prof.get("tools") or {}).get("ghidra_dir", ""),
+        cache_dir=cache_dir,
+        binary_key=bin_key,
+    )
     print(f"Ghidra    : {ghidra_str}")
     print(f"JDK       : {jdk_str}")
 
@@ -477,7 +499,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     else:
         print("Index DB  : NOT BUILT (run `game_re.py index`)")
 
-    _print_tool_guardrails(prof.get("engine", ""), bool(ghidra), has_adapters=bool(active))
+    _print_tool_guardrails(prof.get("engine", ""), bool(ghidra), ghidra_proj_ready=proj_ready, has_adapters=bool(active))
 
 
 def cmd_index(args: argparse.Namespace) -> None:

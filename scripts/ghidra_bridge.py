@@ -173,25 +173,41 @@ def select_compatible_jdk(min_java: Optional[int] = None) -> Tuple[Optional[Tupl
     return None, jdks
 
 
-def format_tool_status(configured_dir: str = "") -> Tuple[Optional[str], str, str]:
-    """Return (headless_bin, ghidra_status_str, jdk_status_str) for status/bootstrap output."""
+def has_ghidra_project(cache_dir: str, binary_key: str) -> bool:
+    """Return True if a Ghidra headless project (.gpr) already exists for this binary."""
+    proj_dir, proj_name = ghidra_project_paths(cache_dir, binary_key)
+    return os.path.isfile(os.path.join(proj_dir, f"{proj_name}.gpr"))
+
+
+def format_tool_status(
+    configured_dir: str = "",
+    cache_dir: Optional[str] = None,
+    binary_key: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[bool], str, str]:
+    """Return (headless_bin, proj_ready_or_None, ghidra_status_str, jdk_status_str)."""
     ghidra = find_ghidra_headless(configured_dir)
     if ghidra:
         gver, min_java = get_ghidra_requirements(ghidra)
         chosen, all_jdks = select_compatible_jdk(min_java)
         ver_tag = f" (v{gver}, requires JDK {min_java}+)" if gver and min_java else (f" (v{gver})" if gver else "")
-        ghidra_str = f"{ghidra}{ver_tag}"
+        proj_ready: Optional[bool] = None
+        proj_tag = ""
+        if cache_dir and binary_key:
+            proj_ready = has_ghidra_project(cache_dir, binary_key)
+            proj_tag = " [project ready]" if proj_ready else " [project NOT initialized]"
+        ghidra_str = f"{ghidra}{ver_tag}{proj_tag}"
         if chosen:
-            jdk_str = f"JDK {chosen[0]} ({chosen[1]}) [OK]"
+            ok_tag = " [OK]" if min_java is not None else ""
+            jdk_str = f"JDK {chosen[0]} ({chosen[1]}){ok_tag}"
         else:
             found = ", ".join(f"JDK {m}" for m, _ in all_jdks) if all_jdks else "none"
             req = f"JDK {min_java}+" if min_java else "JDK"
             jdk_str = f"INCOMPATIBLE (detected: {found}; Ghidra requires {req})"
-        return ghidra, ghidra_str, jdk_str
+        return ghidra, proj_ready, ghidra_str, jdk_str
 
     _, all_jdks = select_compatible_jdk(None)
     jdk_str = f"JDK {all_jdks[0][0]} ({all_jdks[0][1]})" if all_jdks else "not installed"
-    return None, "not installed (optional, see references/tools-setup.md)", jdk_str
+    return None, None, "not installed (optional, see references/tools-setup.md)", jdk_str
 
 
 def _build_ghidra_env(headless_bin: str, max_mem_gb: Optional[int] = None) -> Dict[str, str]:

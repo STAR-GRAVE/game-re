@@ -17,7 +17,7 @@ This skill enforces a fast, thorough, cross-game reverse engineering pipeline de
 ## Core Rules
 
 1. **No Ad-Hoc RE Scripts**: Never write throwaway inline Python/Capstone/PowerShell scripts for PE parsing, disassembly, or repeated archive/CSV scans—run `game_re.py init --index` and put format parsers in `<workspace>/.re-adapters/`.
-2. **Ask Before Falling Back**: If `status`/`init` reports a missing static RE tool (Ghidra, Cpp2IL, ilspycmd, Dumper-7, `ffdec`), pause and ask the user before falling back (Phase 1.4).
+2. **Ask Before Skipping Tools or `ghidra-init`**: If `status`/`init` reports a missing static RE tool or an uninitialized Ghidra project, pause and ask the user before falling back or skipping (Phase 1.4).
 3. **Hard Stop Before Coding**: Complete Phase 3 (Closure Audit) and get user sign-off on Phase 4 (RE Contract) before editing mod code—including read-only engine calls backed by a community SDK.
 
 ## Tool Entry Point (Portable Across Machines)
@@ -51,10 +51,15 @@ Run this phase at the start of any RE or mod-design task (skip only steps alread
 3. **Early Anti-Cheat & Packer/DRM Check**:
    - Watch for **anti-cheat runtimes** (`EasyAntiCheat`, `BattlEye`, `Vanguard`) or **heavy packing/DRM** (abnormally large protection sections, encrypted `.text`, near-zero valid RTTI/strings/disassembly).
    - If detected, **warn the user immediately** before deep RE or proposing runtime hooks—confirm whether to target an offline/anti-cheat-disabled mode, pivot to data/asset-only modding, or stop. Never attempt to bypass DRM or anti-cheat.
-4. **Missing Static RE Tool Policy (HARD STOP — Ask Before Falling Back)**:
-   - When the detected engine or current task would strongly benefit from an external static RE tool that is **not installed** (e.g., **Ghidra** for PGO/LTCG native binaries, **Cpp2IL / Il2CppDumper** for Unity IL2CPP, **ilspycmd** for Unity Mono, **Dumper-7 / UE4SS** for Unreal Engine, or **JPEXS `ffdec`** for Scaleform UI):
+4. **Static RE Tool & `ghidra-init` Policy (HARD STOP — Ask User First)**:
+   - **Missing tool**: When the detected engine or current task would strongly benefit from an external static RE tool that is **not installed** (e.g., **Ghidra** for PGO/LTCG native binaries, **Cpp2IL / Il2CppDumper** for Unity IL2CPP, **ilspycmd** for Unity Mono, **Dumper-7 / UE4SS** for Unreal Engine, or **JPEXS `ffdec`** for Scaleform UI):
      1. **Pause and ask the user first** — state concisely which tool is missing, what accuracy/speed gain it gives, and the shortest install command/link (see [tools-setup.md](./references/tools-setup.md)).
      2. **Only after the user declines or asks to proceed without installing**, fall back to zero-dependency alternatives (annotated Capstone disassembly, pure-Python `.re-adapters/` parser, etc.).
+   - **Ghidra installed, but project not initialized (`[project NOT initialized]`)**: Never silently skip or auto-launch `ghidra-init` (large binaries take ~20–60 min). Pause and ask the user with these 4 preset options:
+     1. Run `ghidra-init` in the background while continuing the task
+     2. Wait for `ghidra-init` to finish before continuing
+     3. Skip `ghidra-init` for now and continue
+     4. Other
    - Core indexing, RTTI/vtable inspection, Call Graph, annotated disassembly, Field-Access auditing, and AOB generation always work out of the box with zero external tools.
 5. **Workspace Adapter Discovery & Authoring Protocol**:
    - The core `game-re` repo stays adapter-free. Run `game_re.py adapters` to inspect adapters in `<workspace>/.re-adapters/` (and optional gitignored `<SKILL_DIR>/local_adapters/`).
