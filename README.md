@@ -1,5 +1,7 @@
 # game-re
 
+English | [简体中文](./README.zh-CN.md)
+
 Cross-game reverse engineering skill and local indexing toolkit for PC game modding (CryEngine, Unreal Engine 4/5, Unity Mono/IL2CPP, Creation Engine, and bare MSVC x64 C++ games).
 
 Built in the open **Agent Skills** format (`SKILL.md` + `scripts/` + `references/`) so it works with **any** AI coding agent (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, etc.) or directly as a standalone CLI, with zero per-machine hardcoded paths.
