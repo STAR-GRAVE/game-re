@@ -211,7 +211,11 @@ def format_tool_status(
     return None, None, "not installed (optional, see references/tools-setup.md)", jdk_str
 
 
-def _build_ghidra_env(headless_bin: str, max_mem_gb: Optional[int] = None) -> Dict[str, str]:
+def _build_ghidra_env(
+    headless_bin: str,
+    max_mem_gb: Optional[int] = None,
+    default_mem_gb: int = 8,
+) -> Dict[str, str]:
     """Validate JDK compatibility for Ghidra and build a ready subprocess environment."""
     ghidra_ver, min_java = get_ghidra_requirements(headless_bin)
     chosen, all_jdks = select_compatible_jdk(min_java)
@@ -230,8 +234,17 @@ def _build_ghidra_env(headless_bin: str, max_mem_gb: Optional[int] = None) -> Di
     env["JAVA_HOME"] = java_home
     env["PATH"] = os.path.join(java_home, "bin") + os.pathsep + env.get("PATH", "")
     env.setdefault("GHIDRA_HOME", get_ghidra_root(headless_bin))
-    if max_mem_gb is not None:
-        env.setdefault("MAXMEM", f"{max_mem_gb}G")
+
+    # Ghidra 12+ reads GHIDRA_HEADLESS_MAXMEM / GHIDRA_MAXMEM (defaulting to 2G if unset);
+    # older releases read MAXMEM. Set all three consistently.
+    mem = (
+        f"{max_mem_gb}G"
+        if max_mem_gb is not None
+        else (env.get("GHIDRA_HEADLESS_MAXMEM") or env.get("GHIDRA_MAXMEM") or f"{default_mem_gb}G")
+    )
+    env["GHIDRA_HEADLESS_MAXMEM"] = mem
+    env["GHIDRA_MAXMEM"] = mem
+    env["MAXMEM"] = mem
     return env
 
 
@@ -246,12 +259,13 @@ def init_ghidra_project(
     binary_path: str,
     cache_dir: str,
     binary_key: str,
-    max_mem_gb: int = 8,
+    max_mem_gb: Optional[int] = None,
 ) -> int:
     """Import and analyze a binary once into a persistent headless Ghidra project."""
     proj_dir, proj_name = ghidra_project_paths(cache_dir, binary_key)
-    env = _build_ghidra_env(headless_bin, max_mem_gb=max_mem_gb)
+    env = _build_ghidra_env(headless_bin, max_mem_gb=max_mem_gb, default_mem_gb=8)
     os.makedirs(proj_dir, exist_ok=True)
+    script_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ghidra_scripts")
     cmd = [
         headless_bin,
         proj_dir,
@@ -259,10 +273,15 @@ def init_ghidra_project(
         "-import",
         os.path.abspath(binary_path),
         "-overwrite",
+        "-scriptPath",
+        script_dir,
+        "-preScript",
+        "ConfigureAnalysis.java",
         "-analysisTimeoutPerFile",
         "7200",
     ]
     print(f"[ghidra] JAVA_HOME: {env['JAVA_HOME']}")
+    print(f"[ghidra] MAXMEM   : {env['GHIDRA_HEADLESS_MAXMEM']}")
     print(f"[ghidra] Running  : {' '.join(cmd)}")
     proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL)
     return proc.returncode
@@ -293,7 +312,7 @@ def decompile_rvas(
             raise RuntimeError(
                 f"Ghidra project not initialized at {gpr}. Run `game_re.py ghidra-init` first."
             )
-        env = _build_ghidra_env(headless_bin)
+        env = _build_ghidra_env(headless_bin, default_mem_gb=4)
         script_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ghidra_scripts")
         rva_arg = ",".join(f"0x{r:X}" for r in missing)
         prog_name = os.path.basename(binary_path)

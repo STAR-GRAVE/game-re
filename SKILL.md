@@ -17,7 +17,7 @@ This skill enforces a fast, thorough, cross-game reverse engineering pipeline de
 ## Core Rules
 
 1. **No Ad-Hoc RE Scripts**: Never write throwaway inline Python/Capstone/PowerShell scripts for PE parsing, disassembly, or repeated archive/CSV scans—run `game_re.py init --index` and put format parsers in `<workspace>/.re-adapters/`.
-2. **Ask Before Skipping Tools or `ghidra-init`**: If `status`/`init` reports a missing static RE tool or an uninitialized Ghidra project, pause and ask the user before falling back or skipping (Phase 1.4).
+2. **Ask Before Skipping Tools or `ghidra-init`**: If `status` reports a missing static RE tool or an uninitialized Ghidra project, pause and ask the user before falling back or skipping (Phase 1.4).
 3. **Hard Stop Before Coding**: Complete Phase 3 (Closure Audit) and get user sign-off on Phase 4 (RE Contract) before editing mod code—including read-only engine calls backed by a community SDK.
 
 ## Tool Entry Point (Portable Across Machines)

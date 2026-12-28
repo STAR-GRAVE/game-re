@@ -32,7 +32,6 @@ from ghidra_bridge import (
     find_ghidra_headless,
     format_tool_status,
     get_ghidra_root,
-    has_ghidra_project,
     init_ghidra_project,
 )
 from pe_engine import PEImage, build_pe_index
@@ -423,10 +422,6 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     if args.index and prof["binaries"] and prof["engine"] != "unity-mono":
         cmd_index(argparse.Namespace(profile=prof_path, binary=None, force=False, skip=""))
-
-    first_key = next(iter(prof["binaries"]), None)
-    proj_ready = has_ghidra_project(get_cache_dir(prof, ws), first_key) if (ghidra_dir and first_key) else None
-    _print_tool_guardrails(prof.get("engine", ""), bool(ghidra_dir), ghidra_proj_ready=proj_ready)
 
 
 def cmd_adapters(args: argparse.Namespace) -> None:
@@ -1040,7 +1035,7 @@ def build_parser(workspace: Optional[str]) -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=40)
 
     sp = sub.add_parser("ghidra-init", help="Run one-time Ghidra Headless analysis on target binary")
-    sp.add_argument("--max-mem", type=int, default=8)
+    sp.add_argument("--max-mem", type=int, default=None, help="Max JVM heap in GB (defaults to GHIDRA_HEADLESS_MAXMEM or 8)")
 
     sp = sub.add_parser("decompile", help="Decompile one or more functions via Ghidra (cached)")
     sp.add_argument("targets", nargs="+")
