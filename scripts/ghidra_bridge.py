@@ -306,15 +306,13 @@ def decompile_rvas(
     dec_dir = os.path.abspath(os.path.join(cache_dir, "decompiled", binary_key))
     os.makedirs(dec_dir, exist_ok=True)
 
-    missing: List[int] = []
-    seen_missing: set[int] = set()
-    for rva in rvas:
-        if rva in seen_missing:
-            continue
-        out_file = os.path.join(dec_dir, f"0x{rva:X}.c")
-        if force or not os.path.isfile(out_file):
-            seen_missing.add(rva)
-            missing.append(rva)
+    missing = list(
+        dict.fromkeys(
+            rva
+            for rva in rvas
+            if force or not os.path.isfile(os.path.join(dec_dir, f"0x{rva:X}.c"))
+        )
+    )
 
     if missing:
         gpr = os.path.join(proj_dir, f"{proj_name}.gpr")
@@ -341,9 +339,8 @@ def decompile_rvas(
         ]
         proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if proc.returncode != 0:
-            raise RuntimeError(
-                f"Ghidra decompile failed (exit {proc.returncode}):\n{proc.stderr[-1500:]}"
-            )
+            err_out = (proc.stderr.strip() or proc.stdout.strip())[-1500:]
+            raise RuntimeError(f"Ghidra decompile failed (exit {proc.returncode}):\n{err_out}")
 
     results: List[Tuple[int, str]] = []
     for rva in rvas:

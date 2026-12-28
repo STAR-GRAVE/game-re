@@ -40,68 +40,71 @@ public class DecompileFunctions extends GhidraScript {
         }
 
         DecompInterface decomp = new DecompInterface();
-        decomp.openProgram(currentProgram);
-        long imageBase = currentProgram.getImageBase().getOffset();
+        try {
+            decomp.openProgram(currentProgram);
+            long imageBase = currentProgram.getImageBase().getOffset();
 
-        for (String clean : rvaTokens) {
-            if (clean.startsWith("0x") || clean.startsWith("0X")) {
-                clean = clean.substring(2);
-            }
-            long rva = Long.parseUnsignedLong(clean, 16);
-            Address addr = currentProgram.getAddressFactory().getDefaultAddressSpace().getAddress(imageBase + rva);
-            Function fn = getFunctionContaining(addr);
-            if (fn == null) {
-                fn = createFunction(addr, String.format("sub_%X", rva));
-            }
-
-            StringBuilder sb = new StringBuilder();
-            sb.append("// Binary: ").append(currentProgram.getName()).append("\n");
-            sb.append(String.format("// Requested RVA: 0x%X (VA: 0x%X)\n", rva, imageBase + rva));
-            if (fn == null) {
-                sb.append("// ERROR: No function at address.\n");
-            } else {
-                long fnRva = fn.getEntryPoint().getOffset() - imageBase;
-                sb.append(String.format("// Function: %s @ RVA 0x%X (size: %d bytes)\n",
-                        fn.getName(true), fnRva, fn.getBody().getNumAddresses()));
-
-                // Callers
-                Set<String> callers = new LinkedHashSet<>();
-                ReferenceIterator refs = currentProgram.getReferenceManager().getReferencesTo(fn.getEntryPoint());
-                while (refs.hasNext()) {
-                    Reference ref = refs.next();
-                    Function caller = getFunctionContaining(ref.getFromAddress());
-                    if (caller != null) {
-                        long cRva = caller.getEntryPoint().getOffset() - imageBase;
-                        callers.add(String.format("%s (0x%X)", caller.getName(true), cRva));
-                    }
+            for (String clean : rvaTokens) {
+                if (clean.startsWith("0x") || clean.startsWith("0X")) {
+                    clean = clean.substring(2);
                 }
-                if (!callers.isEmpty()) {
-                    sb.append("// Callers (").append(callers.size()).append("): ");
-                    int shown = 0;
-                    for (String c : callers) {
-                        if (shown++ > 0) sb.append(", ");
-                        if (shown > 20) { sb.append("..."); break; }
-                        sb.append(c);
+                long rva = Long.parseUnsignedLong(clean, 16);
+                Address addr = currentProgram.getAddressFactory().getDefaultAddressSpace().getAddress(imageBase + rva);
+                Function fn = getFunctionContaining(addr);
+                if (fn == null) {
+                    fn = createFunction(addr, String.format("sub_%X", rva));
+                }
+
+                StringBuilder sb = new StringBuilder();
+                sb.append("// Binary: ").append(currentProgram.getName()).append("\n");
+                sb.append(String.format("// Requested RVA: 0x%X (VA: 0x%X)\n", rva, imageBase + rva));
+                if (fn == null) {
+                    sb.append("// ERROR: No function at address.\n");
+                } else {
+                    long fnRva = fn.getEntryPoint().getOffset() - imageBase;
+                    sb.append(String.format("// Function: %s @ RVA 0x%X (size: %d bytes)\n",
+                            fn.getName(true), fnRva, fn.getBody().getNumAddresses()));
+
+                    // Callers
+                    Set<String> callers = new LinkedHashSet<>();
+                    ReferenceIterator refs = currentProgram.getReferenceManager().getReferencesTo(fn.getEntryPoint());
+                    while (refs.hasNext()) {
+                        Reference ref = refs.next();
+                        Function caller = getFunctionContaining(ref.getFromAddress());
+                        if (caller != null) {
+                            long cRva = caller.getEntryPoint().getOffset() - imageBase;
+                            callers.add(String.format("%s (0x%X)", caller.getName(true), cRva));
+                        }
+                    }
+                    if (!callers.isEmpty()) {
+                        sb.append("// Callers (").append(callers.size()).append("): ");
+                        int shown = 0;
+                        for (String c : callers) {
+                            if (shown++ > 0) sb.append(", ");
+                            if (shown > 20) { sb.append("..."); break; }
+                            sb.append(c);
+                        }
+                        sb.append("\n");
                     }
                     sb.append("\n");
-                }
-                sb.append("\n");
 
-                DecompileResults res = decomp.decompileFunction(fn, 60, monitor);
-                if (res != null && res.decompileCompleted() && res.getDecompiledFunction() != null) {
-                    sb.append(res.getDecompiledFunction().getC());
-                } else {
-                    sb.append("// Decompilation failed: ")
-                      .append(res != null ? res.getErrorMessage() : "unknown")
-                      .append("\n");
+                    DecompileResults res = decomp.decompileFunction(fn, 60, monitor);
+                    if (res != null && res.decompileCompleted() && res.getDecompiledFunction() != null) {
+                        sb.append(res.getDecompiledFunction().getC());
+                    } else {
+                        sb.append("// Decompilation failed: ")
+                          .append(res != null ? res.getErrorMessage() : "unknown")
+                          .append("\n");
+                    }
+                }
+
+                File outFile = new File(outDir, String.format("0x%X.c", rva));
+                try (OutputStreamWriter w = new OutputStreamWriter(new FileOutputStream(outFile), StandardCharsets.UTF_8)) {
+                    w.write(sb.toString());
                 }
             }
-
-            File outFile = new File(outDir, String.format("0x%X.c", rva));
-            try (OutputStreamWriter w = new OutputStreamWriter(new FileOutputStream(outFile), StandardCharsets.UTF_8)) {
-                w.write(sb.toString());
-            }
+        } finally {
+            decomp.dispose();
         }
-        decomp.dispose();
     }
 }

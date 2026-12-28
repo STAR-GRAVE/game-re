@@ -798,20 +798,17 @@ def cmd_disasm(args: argparse.Namespace) -> None:
         print("\n".join(lines))
 
 
+def _split_targets(targets: List[str]) -> List[str]:
+    return [piece.strip() for raw in targets for piece in raw.split(",") if piece.strip()]
+
+
 def cmd_fields(args: argparse.Namespace) -> None:
     with _open_session(args) as (_, _, _, bin_path, conn):
         pe = PEImage(bin_path)
         func_items: List[Tuple[int, str, int]] = []
         seen_rvas: Set[int] = set()
 
-        expanded_targets: List[str] = []
-        for raw_tok in args.targets:
-            for piece in raw_tok.split(","):
-                piece = piece.strip()
-                if piece:
-                    expanded_targets.append(piece)
-
-        for tok in expanded_targets:
+        for tok in _split_targets(args.targets):
             if tok.lower().startswith(("0x", "id:")) or tok.isdigit():
                 rva = resolve_rva(conn, tok)
                 if rva not in seen_rvas:
@@ -937,12 +934,7 @@ def cmd_decompile(args: argparse.Namespace) -> None:
     with _open_session(args) as (ws, prof, bin_key, bin_path, conn):
         cache_dir = get_cache_dir(prof, ws)
         headless = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
-        rvas = [
-            resolve_rva(conn, tok.strip())
-            for raw in args.targets
-            for tok in raw.split(",")
-            if tok.strip()
-        ]
+        rvas = [resolve_rva(conn, tok) for tok in _split_targets(args.targets)]
         if not headless:
             print("Ghidra not installed; falling back to annotated disassembly.")
             pe = PEImage(bin_path)
