@@ -588,14 +588,27 @@ def cmd_status(args: argparse.Namespace) -> None:
     if os.path.isfile(db_path):
         conn = sqlite3.connect(db_path)
         try:
-            tables = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
-                    "AND name NOT IN ('meta', 'sections', 'rtti_bases', 'vtable_entries', 'function_chunks') ORDER BY name"
-                )
-            ]
-            counts = {tbl: conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0] for tbl in tables}
+            all_tables = conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+            vtab_names = {
+                name for name, sql in all_tables
+                if sql and sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE")
+            }
+            shadow_tables = {
+                f"{vt}_{suffix}"
+                for vt in vtab_names
+                for suffix in ("data", "idx", "content", "docsize", "config", "segments", "segdir", "stat")
+            }
+            skip_tables = {"meta", "sections", "rtti_bases", "vtable_entries", "function_chunks"} | shadow_tables
+            counts = {}
+            for tbl, _ in all_tables:
+                if tbl in skip_tables:
+                    continue
+                try:
+                    counts[tbl] = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+                except sqlite3.Error:
+                    continue
         finally:
             conn.close()
         print(f"Index DB  : {db_path} ({os.path.getsize(db_path) / (1024*1024):.1f} MB)")
@@ -610,7 +623,7 @@ def cmd_status(args: argparse.Namespace) -> None:
 
     prot_warnings = _collect_protection_warnings(
         prof,
-        bin_path,
+        bin_path if pe_enabled else "",
         stats=counts if pe_enabled else None,
     )
     _print_tool_guardrails(
