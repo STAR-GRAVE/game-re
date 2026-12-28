@@ -457,7 +457,8 @@ def cmd_adapters(args: argparse.Namespace) -> None:
 def cmd_status(args: argparse.Namespace) -> None:
     ws, prof = find_profile(args.profile)
     bin_key, bin_path = select_binary(prof, ws, args.binary)
-    db_path = get_db_path(get_cache_dir(prof, ws), bin_key)
+    cache_dir = get_cache_dir(prof, ws)
+    db_path = get_db_path(cache_dir, bin_key)
 
     print(f"Skill Root: {SKILL_ROOT}")
     print(f"Workspace : {ws}")
@@ -472,7 +473,6 @@ def cmd_status(args: argparse.Namespace) -> None:
     ]
     print(f"Adapters  : {', '.join(active) if active else 'none (PE core only)'}")
 
-    cache_dir = get_cache_dir(prof, ws)
     ghidra, proj_ready, ghidra_str, jdk_str = format_tool_status(
         (prof.get("tools") or {}).get("ghidra_dir", ""),
         cache_dir=cache_dir,

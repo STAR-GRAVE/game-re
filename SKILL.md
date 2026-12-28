@@ -60,7 +60,6 @@ Run this phase at the start of any RE or mod-design task (skip only steps alread
      2. Wait for `ghidra-init` to finish before continuing
      3. Skip `ghidra-init` for now and continue
      4. Other
-   - Core indexing, RTTI/vtable inspection, Call Graph, annotated disassembly, Field-Access auditing, and AOB generation always work out of the box with zero external tools.
 5. **Workspace Adapter Discovery & Authoring Protocol**:
    - The core `game-re` repo stays adapter-free. Run `game_re.py adapters` to inspect adapters in `<workspace>/.re-adapters/` (and optional gitignored `<SKILL_DIR>/local_adapters/`).
    - If the game uses engine-specific symbols, reflection SDKs, or archives (e.g., Address Library CSV, `.pak`/`.ba2`, Scaleform `.gfx`, Unity IL2CPP `script.json`, UE5 Dumper-7):

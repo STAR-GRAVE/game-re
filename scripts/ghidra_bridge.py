@@ -28,6 +28,11 @@ COMMON_JDK_PARENTS = [
 
 def find_ghidra_headless(configured_dir: str = "") -> Optional[str]:
     """Locate analyzeHeadless.bat (Windows) or analyzeHeadless (POSIX)."""
+    bin_names = (
+        ("analyzeHeadless.bat", "analyzeHeadless")
+        if os.name == "nt"
+        else ("analyzeHeadless", "analyzeHeadless.bat")
+    )
     candidates: List[str] = []
     if configured_dir:
         candidates.append(configured_dir)
@@ -35,19 +40,18 @@ def find_ghidra_headless(configured_dir: str = "") -> Optional[str]:
     if env_home:
         candidates.append(env_home)
 
-    which = shutil.which("analyzeHeadless.bat") or shutil.which("analyzeHeadless")
-    if which:
-        return which
+    for bn in bin_names:
+        which = shutil.which(bn)
+        if which:
+            return which
 
     candidates.extend(COMMON_GHIDRA_SEARCH)
     for base in candidates:
         if not base or not os.path.exists(base):
             continue
         for rel in (
-            os.path.join("support", "analyzeHeadless.bat"),
-            os.path.join("support", "analyzeHeadless"),
-            "analyzeHeadless.bat",
-            "analyzeHeadless",
+            *(os.path.join("support", bn) for bn in bin_names),
+            *bin_names,
         ):
             p = os.path.join(base, rel)
             if os.path.isfile(p):
@@ -56,11 +60,8 @@ def find_ghidra_headless(configured_dir: str = "") -> Optional[str]:
         try:
             for entry in sorted(os.listdir(base), reverse=True):
                 if entry.lower().startswith("ghidra"):
-                    for rel in (
-                        os.path.join("support", "analyzeHeadless.bat"),
-                        os.path.join("support", "analyzeHeadless"),
-                    ):
-                        p = os.path.join(base, entry, rel)
+                    for bn in bin_names:
+                        p = os.path.join(base, entry, "support", bn)
                         if os.path.isfile(p):
                             return p
         except OSError:
@@ -287,12 +288,12 @@ def decompile_rvas(
             missing.append(rva)
 
     if missing:
-        env = _build_ghidra_env(headless_bin)
         gpr = os.path.join(proj_dir, f"{proj_name}.gpr")
         if not os.path.isfile(gpr):
             raise RuntimeError(
                 f"Ghidra project not initialized at {gpr}. Run `game_re.py ghidra-init` first."
             )
+        env = _build_ghidra_env(headless_bin)
         script_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ghidra_scripts")
         rva_arg = ",".join(f"0x{r:X}" for r in missing)
         prog_name = os.path.basename(binary_path)
