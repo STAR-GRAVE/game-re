@@ -937,7 +937,12 @@ def cmd_decompile(args: argparse.Namespace) -> None:
     with _open_session(args) as (ws, prof, bin_key, bin_path, conn):
         cache_dir = get_cache_dir(prof, ws)
         headless = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
-        rvas = [resolve_rva(conn, tok) for tok in args.targets]
+        rvas = [
+            resolve_rva(conn, tok.strip())
+            for raw in args.targets
+            for tok in raw.split(",")
+            if tok.strip()
+        ]
         if not headless:
             print("Ghidra not installed; falling back to annotated disassembly.")
             pe = PEImage(bin_path)

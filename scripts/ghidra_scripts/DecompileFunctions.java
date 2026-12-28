@@ -1,5 +1,5 @@
 // Ghidra Headless script: Decompile one or more functions by RVA and emit C pseudocode + Xrefs.
-// Args: <output_dir> <comma_separated_hex_rvas>
+// Args: <output_dir> <rva1> [rva2 ...] (each arg may also be comma-separated)
 //@category GameRE
 
 import ghidra.app.decompiler.DecompInterface;
@@ -14,7 +14,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 public class DecompileFunctions extends GhidraScript {
@@ -22,20 +24,26 @@ public class DecompileFunctions extends GhidraScript {
     public void run() throws Exception {
         String[] args = getScriptArgs();
         if (args.length < 2) {
-            printerr("Usage: DecompileFunctions.java <output_dir> <rva1,rva2,...>");
+            printerr("Usage: DecompileFunctions.java <output_dir> <rva1> [rva2 ...]");
             return;
         }
         File outDir = new File(args[0]);
         outDir.mkdirs();
-        String[] rvaTokens = args[1].split(",");
+        List<String> rvaTokens = new ArrayList<>();
+        for (int i = 1; i < args.length; i++) {
+            for (String tok : args[i].split(",")) {
+                String clean = tok.trim();
+                if (!clean.isEmpty()) {
+                    rvaTokens.add(clean);
+                }
+            }
+        }
 
         DecompInterface decomp = new DecompInterface();
         decomp.openProgram(currentProgram);
         long imageBase = currentProgram.getImageBase().getOffset();
 
-        for (String tok : rvaTokens) {
-            String clean = tok.trim();
-            if (clean.isEmpty()) continue;
+        for (String clean : rvaTokens) {
             if (clean.startsWith("0x") || clean.startsWith("0X")) {
                 clean = clean.substring(2);
             }

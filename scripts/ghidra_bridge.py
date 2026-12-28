@@ -307,9 +307,13 @@ def decompile_rvas(
     os.makedirs(dec_dir, exist_ok=True)
 
     missing: List[int] = []
+    seen_missing: set[int] = set()
     for rva in rvas:
+        if rva in seen_missing:
+            continue
         out_file = os.path.join(dec_dir, f"0x{rva:X}.c")
         if force or not os.path.isfile(out_file):
+            seen_missing.add(rva)
             missing.append(rva)
 
     if missing:
@@ -319,7 +323,6 @@ def decompile_rvas(
                 f"Ghidra project not initialized at {gpr}. Run `game_re.py ghidra-init` first."
             )
         env = _build_ghidra_env(headless_bin, default_mem_gb=4)
-        rva_arg = ",".join(f"0x{r:X}" for r in missing)
         prog_name = os.path.basename(binary_path)
         cmd = [
             headless_bin,
@@ -334,7 +337,7 @@ def decompile_rvas(
             "-postScript",
             "DecompileFunctions.java",
             dec_dir,
-            rva_arg,
+            *(f"0x{r:X}" for r in missing),
         ]
         proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if proc.returncode != 0:
