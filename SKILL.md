@@ -14,12 +14,12 @@ This skill enforces a fast, thorough, cross-game reverse engineering pipeline de
 
 ## Tool Entry Point (Portable Across Machines)
 
-Let `<SKILL_DIR>` be the directory containing this `SKILL.md` (typically `~/.gemini/config/skills/game-re`).
+Let `<SKILL_DIR>` be the directory containing this `SKILL.md`.
 Always invoke the CLI via the skill's isolated virtual environment so it runs offline with zero workspace pollution:
 
 ```powershell
 # PowerShell (Windows):
-$skill = Join-Path $HOME '.gemini\config\skills\game-re'
+$skill = "<SKILL_DIR>"
 & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" <command> [args]
 ```
 
@@ -29,7 +29,7 @@ On a brand-new machine (or whenever `<SKILL_DIR>\.venv\Scripts\python.exe` does 
 
 1. Run the portable bootstrap script once:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File (Join-Path $HOME '.gemini\config\skills\game-re\scripts\bootstrap.ps1')
+   powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\bootstrap.ps1"
    ```
    - This creates the isolated `.venv` (`capstone`) and checks whether optional `JDK` / `Ghidra` is available on this machine.
 2. **Missing Static RE Tool Policy (Ask Before Falling Back)**:
@@ -57,7 +57,7 @@ On a brand-new machine (or whenever `<SKILL_DIR>\.venv\Scripts\python.exe` does 
 
 ## Phase 1: Four-Source Parallel Discovery
 
-Never rely on a single layer (e.g., raw disassembly alone). Gather clues across all applicable layers in parallel (for complex multi-layer features, spawn 2-3 `research` subagents in parallel):
+Never rely on a single layer (e.g., raw disassembly alone). Gather clues across all applicable layers in parallel (when your agent supports parallel read-only subagents, fan out across layers in parallel):
 
 1. **SDK & Symbols**: Search community headers / SDK (`game_re.py sdk`) and symbol/ID adapters (if configured).
 2. **Binary Static Index**: Query SQLite (`game_re.py class`, `vtable`, `vtable-xrefs`, `str`, `func`, `callers`, `callees`, `disasm`, `decompile`).

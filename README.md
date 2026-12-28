@@ -2,7 +2,7 @@
 
 Cross-game reverse engineering skill and local indexing toolkit for PC game modding (CryEngine, Unreal Engine 4/5, Unity Mono/IL2CPP, Creation Engine, and bare MSVC x64 C++ games).
 
-Designed to work as a global Antigravity skill at `~/.gemini/config/skills/game-re` with zero per-machine hardcoded paths.
+Built in the open **Agent Skills** format (`SKILL.md` + `scripts/` + `references/`) so it works with **any** AI coding agent (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, etc.) or directly as a standalone CLI, with zero per-machine hardcoded paths.
 
 ## What It Provides
 
@@ -12,21 +12,33 @@ Designed to work as a global Antigravity skill at `~/.gemini/config/skills/game-
 - **Pluggable Workspace Adapters**: Core stays 100% engine-agnostic; per-game/engine adapters live in `<workspace>/.re-adapters/` (or gitignored `local_adapters/`) and auto-register indexing hooks and CLI commands per `references/adapter-spec.md`.
 - **Optional Ghidra Bridge (`scripts/ghidra_bridge.py`)**: Cached headless C pseudocode decompilation when Ghidra is installed.
 
-## Install on a New Machine
+## Install
 
-Clone into your global Antigravity skills directory:
+Pick the global skills directory for your agent (or any folder for standalone / project-local use):
+
+| Agent | Global Skills Path (`$skill`) |
+|---|---|
+| **Claude Code** | `$HOME\.claude\skills\game-re` |
+| **Codex / Open Agent Skills** | `$HOME\.agents\skills\game-re` |
+| **Cursor** | `$HOME\.cursor\skills\game-re` |
+| **Antigravity** | `$HOME\.gemini\config\skills\game-re` |
+| **Gemini CLI** | `$HOME\.gemini\skills\game-re` |
+| **Other Agents / Standalone** | Any directory (point the agent to `SKILL.md`) |
+
+Clone the repo and run the one-time bootstrap script (creates an isolated Python 3.11 `.venv` with `capstone`):
 
 ```powershell
-git clone https://github.com/STAR-GRAVE/game-re.git "$HOME\.gemini\config\skills\game-re"
-powershell -ExecutionPolicy Bypass -File "$HOME\.gemini\config\skills\game-re\scripts\bootstrap.ps1"
+$skill = "$HOME\.agents\skills\game-re"   # replace with your agent's path from the table above
+git clone https://github.com/STAR-GRAVE/game-re.git $skill
+powershell -ExecutionPolicy Bypass -File "$skill\scripts\bootstrap.ps1"
 ```
 
 ## Quick Usage
 
-Inside any game mod workspace (or let the agent run `init` automatically):
+Inside any game mod workspace (or let your agent run `init` automatically):
 
 ```powershell
-$skill = Join-Path $HOME '.gemini\config\skills\game-re'
+$skill = "<path-to-game-re>"
 $re = { & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" @args }
 
 & $re init --game-dir "D:\Games\MyGame" --engine native-cpp --index

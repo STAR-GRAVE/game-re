@@ -23,7 +23,7 @@ java -version
 3. Set environment variable `GHIDRA_HOME=D:\Tools\ghidra` (or set `"ghidra_dir": "D:/Tools/ghidra"` in your workspace's `re-profile.json`).
 4. Run one-time headless analysis for the target binary:
    ```powershell
-   $skill = Join-Path $HOME '.gemini\config\skills\game-re'
+   $skill = "<SKILL_DIR>"
    & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" ghidra-init
    ```
    > Large binaries (~80+ MB) take ~20–60 minutes on the first full analysis and benefit from 16GB+ RAM. Once initialized, `game_re.py decompile <rva>` returns cached C pseudocode in seconds.
