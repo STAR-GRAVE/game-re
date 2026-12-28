@@ -34,7 +34,13 @@ from ghidra_bridge import (
     get_ghidra_root,
     init_ghidra_project,
 )
-from pe_engine import PEImage, build_pe_index
+from pe_engine import (
+    PEImage,
+    build_pe_index,
+    detect_anticheat,
+    init_empty_db,
+    scan_pe_protection,
+)
 
 
 def find_profile(explicit: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
@@ -61,12 +67,28 @@ def find_profile(explicit: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
     )
 
 
+def get_analysis_mode(profile: Dict[str, Any]) -> str:
+    mode = (profile.get("mode") or "pe").strip().lower()
+    return "adapter-only" if mode == "adapter-only" else "pe"
+
+
 def select_binary(
-    profile: Dict[str, Any], workspace: str, bin_key: Optional[str] = None
+    profile: Dict[str, Any],
+    workspace: str,
+    bin_key: Optional[str] = None,
+    required: bool = False,
 ) -> Tuple[str, str]:
+    """Resolve (db_key, binary_path). Returns (sanitized_game_key, '') when binaries is empty and required=False."""
     bins = profile.get("binaries", {})
     if not bins:
-        raise ValueError("No binaries configured in re-profile.json")
+        if required:
+            raise ValueError(
+                "This command requires a configured PE binary in re-profile.json "
+                "(current workspace is in adapter-only mode or has no binaries)."
+            )
+        raw_name = bin_key or profile.get("game") or "workspace"
+        safe_key = "".join(c if (c.isalnum() or c in "-_") else "_" for c in raw_name).strip("_") or "workspace"
+        return safe_key, ""
     if bin_key:
         if bin_key not in bins:
             raise ValueError(f"Unknown binary '{bin_key}'. Available: {list(bins.keys())}")
@@ -96,9 +118,12 @@ def open_db(db_path: str) -> sqlite3.Connection:
 @contextmanager
 def _open_session(
     args: argparse.Namespace,
+    require_binary: bool = False,
 ) -> Iterator[Tuple[str, Dict[str, Any], str, str, sqlite3.Connection]]:
     ws, prof = find_profile(args.profile)
-    bin_key, bin_path = select_binary(prof, ws, args.binary)
+    bin_key, bin_path = select_binary(prof, ws, args.binary, required=require_binary)
+    if require_binary and not os.path.isfile(bin_path):
+        raise FileNotFoundError(f"Configured PE binary not found on disk: {bin_path}")
     conn = open_db(get_db_path(get_cache_dir(prof, ws), bin_key))
     try:
         yield ws, prof, bin_key, bin_path, conn
@@ -226,6 +251,7 @@ def make_adapter_ctx() -> SimpleNamespace:
     return SimpleNamespace(
         skill_root=SKILL_ROOT,
         find_profile=find_profile,
+        get_analysis_mode=get_analysis_mode,
         select_binary=select_binary,
         get_cache_dir=get_cache_dir,
         get_db_path=get_db_path,
@@ -254,6 +280,7 @@ def _detect_game_layout(
     workspace: str,
     engine: str = "native-cpp",
     explicit_binary: Optional[str] = None,
+    mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     gdir = os.path.abspath(game_dir)
     game_name = os.path.basename(gdir.rstrip("\\/")) or os.path.basename(workspace)
@@ -311,12 +338,18 @@ def _detect_game_layout(
         ):
             sdk_dirs.append(rel)
 
-    detected_ghidra = find_ghidra_headless()
-    ghidra_dir = get_ghidra_root(detected_ghidra).replace("\\", "/") if detected_ghidra else ""
+    resolved_mode = mode if mode in ("pe", "adapter-only") else (
+        "adapter-only" if (engine.lower() == "unity-mono" or not primary_path) else "pe"
+    )
+    ghidra_dir = ""
+    if resolved_mode == "pe":
+        detected_ghidra = find_ghidra_headless()
+        ghidra_dir = get_ghidra_root(detected_ghidra).replace("\\", "/") if detected_ghidra else ""
 
     return {
         "game": game_name,
         "engine": engine,
+        "mode": resolved_mode,
         "game_dir": gdir.replace("\\", "/"),
         "cache_dir": "re-cache",
         "kb_dir": "re-kb",
@@ -346,14 +379,55 @@ _CLASS_RANK_ORDER = (
 )
 
 
+def _collect_protection_warnings(
+    profile: Dict[str, Any],
+    bin_path: str = "",
+    stats: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, str]]:
+    warnings: List[Dict[str, str]] = []
+    gdir = profile.get("game_dir", "")
+    if gdir and os.path.isdir(gdir):
+        warnings.extend(detect_anticheat(gdir))
+    if bin_path and os.path.isfile(bin_path):
+        warnings.extend(scan_pe_protection(bin_path, stats=stats))
+    return warnings
+
+
+def _print_protection_warnings(warnings: List[Dict[str, str]]) -> None:
+    for w in warnings:
+        print(f"[PROTECTION WARNING][{w['level'].upper()}] {w['message']}")
+
+
 def _print_tool_guardrails(
     engine: str,
     has_ghidra: bool,
     ghidra_proj_ready: Optional[bool] = None,
     has_adapters: Optional[bool] = None,
+    pe_enabled: bool = True,
+    protection_warnings: Optional[List[Dict[str, str]]] = None,
 ) -> None:
     eng = (engine or "").lower()
-    if eng in _NATIVE_GHIDRA_ENGINES:
+    prot = protection_warnings or []
+    _print_protection_warnings(prot)
+
+    has_high_ac = any(w.get("code") == "anticheat" for w in prot)
+    has_high_packer = any(
+        w.get("level") == "high" and w.get("code") != "anticheat" for w in prot
+    )
+
+    if pe_enabled and (has_high_ac or has_high_packer):
+        print(
+            "[ACTION REQUIRED] Anti-cheat or heavy packing/DRM detected. Per Phase 1.3, "
+            'warn the user immediately — confirm whether to switch to `mode: "adapter-only"` '
+            "(`--mode adapter-only`), target an offline mode, or stop. Never bypass DRM or anti-cheat."
+        )
+    elif has_high_ac:
+        print(
+            "[ACTION REQUIRED] Anti-cheat runtime detected. Per Phase 1.3, warn the user "
+            "and confirm offline/anti-cheat-disabled mode or asset-only modding before proceeding."
+        )
+
+    if pe_enabled and not has_high_packer and eng in _NATIVE_GHIDRA_ENGINES:
         if not has_ghidra:
             print(
                 "[ACTION REQUIRED] Ghidra is not installed. Per Phase 1.4, "
@@ -364,10 +438,11 @@ def _print_tool_guardrails(
                 "[ACTION REQUIRED] Ghidra project is NOT initialized for this binary. Per Phase 1.4, "
                 "pause and ask the user (1: background init + continue, 2: wait for init, 3: skip init for now, 4: other)."
             )
-    if has_adapters is False and eng in _ADAPTER_SUGGEST_ENGINES:
+
+    if has_adapters is False and (not pe_enabled or eng in _ADAPTER_SUGGEST_ENGINES):
         print(
             "[HINT] No active workspace adapters in .re-adapters/. "
-            "Consider adding engine adapters (see references/adapter-spec.md)."
+            "Consider adding engine/SDK/script adapters (see references/adapter-spec.md)."
         )
 
 
@@ -377,20 +452,32 @@ def cmd_init(args: argparse.Namespace) -> None:
     if not os.path.isdir(game_dir):
         raise FileNotFoundError(f"Game directory not found: {game_dir}")
 
+    req_mode = "adapter-only" if args.no_pe else args.mode
     prof = _detect_game_layout(
-        game_dir, ws, engine=args.engine, explicit_binary=args.main_binary
+        game_dir,
+        ws,
+        engine=args.engine,
+        explicit_binary=args.main_binary,
+        mode=req_mode,
     )
     prof_path = os.path.join(ws, "re-profile.json")
+    mode = get_analysis_mode(prof)
+    pe_enabled = mode == "pe"
+    _, primary_bin = select_binary(prof, ws)
 
     print(f"[init] Game            : {prof['game']}")
     print(f"[init] Engine          : {prof['engine']}")
+    print(f"[init] Mode            : {mode}")
     for k, v in prof["binaries"].items():
         print(f"[init] Primary binary  : [{k}] {v['path']}")
     if prof["sdk_dirs"]:
         print(f"[init] SDK dirs        : {', '.join(prof['sdk_dirs'])}")
     ghidra_dir = (prof.get("tools") or {}).get("ghidra_dir", "")
-    if ghidra_dir:
+    if pe_enabled and ghidra_dir:
         print(f"[init] Ghidra          : {ghidra_dir}")
+
+    if args.dry_run or not (args.index and pe_enabled):
+        _print_protection_warnings(_collect_protection_warnings(prof, primary_bin))
 
     if args.dry_run:
         print("\n[init] Dry-run profile preview:")
@@ -409,19 +496,28 @@ def cmd_init(args: argparse.Namespace) -> None:
     os.makedirs(kb_dir, exist_ok=True)
     overview = os.path.join(kb_dir, "00-engine-overview.md")
     if not os.path.isfile(overview):
-        first_bin = next(iter(prof["binaries"].values()))["path"] if prof["binaries"] else "TBD"
+        first_bin = next(iter(prof["binaries"].values()))["path"] if prof["binaries"] else "N/A (adapter-only)"
         with open(overview, "w", encoding="utf-8") as f:
             f.write(
                 f"# {prof['game']} Reverse Engineering Knowledge Base\n\n"
                 f"- **Engine**: `{prof['engine']}`\n"
+                f"- **Mode**: `{mode}`\n"
                 f"- **Primary Binary**: `{first_bin}`\n\n"
                 f"## Verified Findings\n"
-                f"*(Append verified vtables, struct offsets, state machines, and pitfalls here.)*\n"
+                f"*(Append verified vtables, struct offsets, reflection/script signatures, state machines, and pitfalls here.)*\n"
             )
         print(f"[init] Initialized {overview}")
 
-    if args.index and prof["binaries"] and prof["engine"] != "unity-mono":
-        cmd_index(argparse.Namespace(profile=prof_path, binary=None, force=False, skip=""))
+    if args.index:
+        cmd_index(
+            argparse.Namespace(
+                profile=prof_path,
+                binary=None,
+                force=False,
+                skip="",
+                no_pe=not pe_enabled,
+            )
+        )
 
 
 def cmd_adapters(args: argparse.Namespace) -> None:
@@ -451,6 +547,8 @@ def cmd_adapters(args: argparse.Namespace) -> None:
 
 def cmd_status(args: argparse.Namespace) -> None:
     ws, prof = find_profile(args.profile)
+    mode = get_analysis_mode(prof)
+    pe_enabled = mode == "pe"
     bin_key, bin_path = select_binary(prof, ws, args.binary)
     cache_dir = get_cache_dir(prof, ws)
     db_path = get_db_path(cache_dir, bin_key)
@@ -458,24 +556,35 @@ def cmd_status(args: argparse.Namespace) -> None:
     print(f"Skill Root: {SKILL_ROOT}")
     print(f"Workspace : {ws}")
     print(f"Game      : {prof.get('game', '?')} (engine={prof.get('engine', '?')})")
-    print(f"Binary    : [{bin_key}] {bin_path} ({'OK' if os.path.isfile(bin_path) else 'MISSING'})")
-    print(f"Capstone  : {'OK' if HAS_CAPSTONE else 'MISSING'}")
+    print(f"Mode      : {mode}")
+    if bin_path:
+        print(f"Binary    : [{bin_key}] {bin_path} ({'OK' if os.path.isfile(bin_path) else 'MISSING'})")
+    else:
+        print(f"Binary    : none (db_key={bin_key})")
+    if pe_enabled:
+        print(f"Capstone  : {'OK' if HAS_CAPSTONE else 'MISSING'}")
 
     active = [
         f"{meta.get('name', mod_key)}({scope})"
         for scope, mod_key, _, mod, meta in discover_adapters(ws)
         if callable(getattr(mod, "matches", None)) and mod.matches(prof, ws)
     ]
-    print(f"Adapters  : {', '.join(active) if active else 'none (PE core only)'}")
+    print(f"Adapters  : {', '.join(active) if active else ('none (PE core only)' if pe_enabled else 'none')}")
 
-    ghidra, proj_ready, ghidra_str, jdk_str = format_tool_status(
-        (prof.get("tools") or {}).get("ghidra_dir", ""),
-        cache_dir=cache_dir,
-        binary_key=bin_key,
-    )
-    print(f"Ghidra    : {ghidra_str}")
-    print(f"JDK       : {jdk_str}")
+    ghidra: Optional[str] = None
+    proj_ready: Optional[bool] = None
+    if pe_enabled:
+        ghidra, proj_ready, ghidra_str, jdk_str = format_tool_status(
+            (prof.get("tools") or {}).get("ghidra_dir", ""),
+            cache_dir=cache_dir,
+            binary_key=bin_key,
+        )
+        print(f"Ghidra    : {ghidra_str}")
+        print(f"JDK       : {jdk_str}")
+    else:
+        print("Ghidra    : skipped (mode=adapter-only)")
 
+    counts: Optional[Dict[str, int]] = None
     if os.path.isfile(db_path):
         conn = sqlite3.connect(db_path)
         try:
@@ -490,32 +599,70 @@ def cmd_status(args: argparse.Namespace) -> None:
         finally:
             conn.close()
         print(f"Index DB  : {db_path} ({os.path.getsize(db_path) / (1024*1024):.1f} MB)")
-        print("Stats     : " + ", ".join(f"{k}={v:,}" for k, v in counts.items()))
+        shown_counts = (
+            counts
+            if pe_enabled
+            else {k: v for k, v in counts.items() if v > 0 or k not in ("functions", "rtti_classes", "strings", "vtables", "xrefs")}
+        )
+        print("Stats     : " + (", ".join(f"{k}={v:,}" for k, v in shown_counts.items()) or "empty"))
     else:
         print("Index DB  : NOT BUILT (run `game_re.py index`)")
 
-    _print_tool_guardrails(prof.get("engine", ""), bool(ghidra), ghidra_proj_ready=proj_ready, has_adapters=bool(active))
+    prot_warnings = _collect_protection_warnings(
+        prof,
+        bin_path,
+        stats=counts if pe_enabled else None,
+    )
+    _print_tool_guardrails(
+        prof.get("engine", ""),
+        bool(ghidra),
+        ghidra_proj_ready=proj_ready,
+        has_adapters=bool(active),
+        pe_enabled=pe_enabled,
+        protection_warnings=prot_warnings,
+    )
 
 
 def cmd_index(args: argparse.Namespace) -> None:
     ws, prof = find_profile(args.profile)
-    bin_key, bin_path = select_binary(prof, ws, args.binary)
+    pe_enabled = (get_analysis_mode(prof) == "pe") and not args.no_pe
+    bin_key, bin_path = select_binary(prof, ws, args.binary, required=pe_enabled)
     db_path = get_db_path(get_cache_dir(prof, ws), bin_key)
 
-    need_pe = args.force or not os.path.isfile(db_path)
-    if not need_pe:
-        conn = sqlite3.connect(db_path)
-        try:
-            m = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-        finally:
-            conn.close()
-        if m.get("binary_path") != bin_path or m.get("file_size") != str(os.path.getsize(bin_path)):
-            need_pe = True
+    need_pe = False
+    pe_stats: Optional[Dict[str, int]] = None
+    if pe_enabled:
+        if not os.path.isfile(bin_path):
+            raise FileNotFoundError(
+                f"Primary PE binary not found: {bin_path}. "
+                'Set binaries in re-profile.json or switch to `mode: "adapter-only"` / `--no-pe`.'
+            )
+        need_pe = args.force or not os.path.isfile(db_path)
+        if not need_pe:
+            conn = sqlite3.connect(db_path)
+            try:
+                m = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            finally:
+                conn.close()
+            if (
+                m.get("mode") != "pe"
+                or m.get("binary_path") != bin_path
+                or m.get("file_size") != str(os.path.getsize(bin_path))
+            ):
+                need_pe = True
 
-    if need_pe:
-        build_pe_index(bin_path, db_path, verbose=True)
+        if need_pe:
+            pe_stats = build_pe_index(bin_path, db_path, verbose=True)
+        else:
+            print(f"[index] PE index up-to-date: {db_path} (use --force to rebuild)")
+
+        _print_protection_warnings(_collect_protection_warnings(prof, bin_path, stats=pe_stats))
     else:
-        print(f"[index] PE index up-to-date: {db_path} (use --force to rebuild)")
+        if args.force or not os.path.isfile(db_path):
+            init_empty_db(db_path, binary_path=bin_path, force=args.force)
+            print(f"[index] Initialized adapter-only DB (PE scan skipped): {db_path}")
+        else:
+            print(f"[index] Skipping PE binary scan (adapter-only mode): {db_path}")
 
     skip_set = {s.strip().lower() for s in (args.skip or "").split(",") if s.strip()}
     for _, mod_key, _, mod, meta in discover_adapters(ws):
@@ -792,7 +939,7 @@ def _cmd_graph(args: argparse.Namespace, direction: str) -> None:
 
 
 def cmd_disasm(args: argparse.Namespace) -> None:
-    with _open_session(args) as (_, _, _, bin_path, conn):
+    with _open_session(args, require_binary=True) as (_, _, _, bin_path, conn):
         rva = resolve_rva(conn, args.target)
         lines = disassemble_function(PEImage(bin_path), conn, rva, max_insns=args.max)
         print("\n".join(lines))
@@ -803,7 +950,7 @@ def _split_targets(targets: List[str]) -> List[str]:
 
 
 def cmd_fields(args: argparse.Namespace) -> None:
-    with _open_session(args) as (_, _, _, bin_path, conn):
+    with _open_session(args, require_binary=True) as (_, _, _, bin_path, conn):
         pe = PEImage(bin_path)
         func_items: List[Tuple[int, str, int]] = []
         seen_rvas: Set[int] = set()
@@ -875,7 +1022,7 @@ def cmd_fields(args: argparse.Namespace) -> None:
 
 
 def cmd_aob(args: argparse.Namespace) -> None:
-    with _open_session(args) as (_, _, _, bin_path, conn):
+    with _open_session(args, require_binary=True) as (_, _, _, bin_path, conn):
         rva = resolve_rva(conn, args.target)
         pat, blen, matches = generate_unique_aob(PEImage(bin_path), rva, min_bytes=args.min_bytes)
         print(f"Target  : {fmt_func_tag(conn, rva)}")
@@ -922,7 +1069,7 @@ def cmd_sdk(args: argparse.Namespace) -> None:
 
 def cmd_ghidra_init(args: argparse.Namespace) -> None:
     ws, prof = find_profile(args.profile)
-    bin_key, bin_path = select_binary(prof, ws, args.binary)
+    bin_key, bin_path = select_binary(prof, ws, args.binary, required=True)
     headless = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
     if not headless:
         print(f"Ghidra not found. See {os.path.join(SKILL_ROOT, 'references', 'tools-setup.md')}")
@@ -931,7 +1078,7 @@ def cmd_ghidra_init(args: argparse.Namespace) -> None:
 
 
 def cmd_decompile(args: argparse.Namespace) -> None:
-    with _open_session(args) as (ws, prof, bin_key, bin_path, conn):
+    with _open_session(args, require_binary=True) as (ws, prof, bin_key, bin_path, conn):
         cache_dir = get_cache_dir(prof, ws)
         headless = find_ghidra_headless((prof.get("tools") or {}).get("ghidra_dir", ""))
         rvas = [resolve_rva(conn, tok) for tok in _split_targets(args.targets)]
@@ -977,13 +1124,16 @@ def build_parser(workspace: Optional[str]) -> argparse.ArgumentParser:
     sp = sub.add_parser("init", help="Scaffold re-profile.json + re-kb/ for a game workspace")
     sp.add_argument("--game-dir", help="Path to installed game directory (defaults to cwd)")
     sp.add_argument("--workspace", help="Mod workspace root (defaults to cwd)")
-    sp.add_argument("--engine", default="native-cpp", help="Engine label identified by the agent (e.g. unreal, unity-il2cpp, unity-mono, cryengine, native-cpp)")
+    sp.add_argument("--engine", default="native-cpp", help="Engine label identified by the agent (e.g. unreal, unity-il2cpp, unity-mono, cryengine, re-engine, rage, native-cpp)")
     sp.add_argument("--main-binary", help="Explicit primary .exe/.dll path (absolute or relative to --game-dir)")
+    sp.add_argument("--mode", choices=("pe", "adapter-only"), default=None, help="Analysis backend mode (defaults to 'adapter-only' for unity-mono or binary-less dirs, else 'pe')")
+    sp.add_argument("--no-pe", action="store_true", help="Shorthand for --mode adapter-only")
     sp.add_argument("--index", action="store_true", help="Build SQLite index after creating profile")
     sp.add_argument("--force", action="store_true", help="Overwrite existing re-profile.json")
     sp.add_argument("--dry-run", action="store_true", help="Print profile without writing files")
 
     sp = sub.add_parser("index", help="Build or refresh SQLite static index + active adapters")
+    sp.add_argument("--no-pe", action="store_true", help="Skip PE binary scan and run workspace adapters only")
     sp.add_argument("--force", action="store_true", help="Force rebuild of PE and adapter indexes")
     sp.add_argument("--skip", default="", help="Comma-separated adapter names to skip")
 

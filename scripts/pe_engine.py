@@ -12,6 +12,7 @@ Works on any Windows x64 MSVC PE binary (.exe / .dll):
 from __future__ import annotations
 
 import bisect
+import math
 import os
 import re
 import sqlite3
@@ -644,6 +645,7 @@ def build_pe_index(
     cur.executemany(
         "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
         [
+            ("mode", "pe"),
             ("binary_path", pe.path),
             ("file_size", str(pe.file_size)),
             ("mtime", str(int(pe.mtime))),
@@ -740,3 +742,293 @@ def build_pe_index(
         "strings": len(strings),
         "xrefs": len(xrefs),
     }
+
+
+def init_empty_db(
+    db_path: str,
+    binary_path: str = "",
+    force: bool = False,
+) -> None:
+    """Create (or reset) a lightweight SQLite DB for adapter-only workspaces."""
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    if force:
+        for suffix in ("", "-wal", "-shm"):
+            p = db_path + suffix
+            if os.path.exists(p):
+                os.remove(p)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        meta_rows = [
+            ("mode", "adapter-only"),
+            ("image_base", "0"),
+            ("built_at", str(int(time.time()))),
+        ]
+        if binary_path:
+            meta_rows.append(("binary_path", os.path.abspath(binary_path)))
+        conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Anti-Cheat & Packer/DRM Protection Heuristics (Phase 1.3)
+# ---------------------------------------------------------------------------
+
+_ANTICHEAT_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("EasyAntiCheat", ("easyanticheat", "start_protected_game.exe")),
+    ("BattlEye", ("battleye", "beclient_x64.dll", "beclient.dll", "beservice.exe", "bedaisy.sys")),
+    ("Riot Vanguard", ("vanguard", "vgk.sys", "vgc.exe")),
+    ("ACE (Anti-Cheat Expert)", ("anti-cheat expert", "ace-base", "ace_guard", "sguard64.exe", "sguardsvc64.exe")),
+    ("nProtect GameGuard", ("gameguard", "gamemon.des", "npggnt.des")),
+    ("XIGNCODE3", ("xigncode", "x3.xem")),
+    ("Denuvo Anti-Cheat", ("denuvo-anti-cheat", "denuvo_anti_cheat")),
+    ("EA AntiCheat", ("eaanticheat", "ea_anticheat")),
+    ("BlackCipher / NGS", ("blackcipher", "nexongamesecurity")),
+    ("PunkBuster", ("punkbuster", "pbsvc.exe")),
+    ("EQU8", ("equ8",)),
+)
+
+_SKIP_AC_DIRS = frozenset(
+    {
+        "data", "content", "assets", "paks", "movies", "video", "audio",
+        "sound", "sounds", "localization", "locales", "re-cache", "re-kb",
+        ".git", ".venv", "build", "dist", "mods", "saves", "screenshots",
+    }
+)
+
+_HIGH_PACKER_SECTIONS: Tuple[Tuple[str, str], ...] = (
+    (".vmp", "VMProtect"),
+    ("vmp", "VMProtect"),
+    (".themida", "Themida / WinLicense"),
+    (".winlice", "Themida / WinLicense"),
+    (".oreans", "Themida / WinLicense"),
+    (".enigma", "Enigma Protector"),
+    ("upx", "UPX"),
+    (".upx", "UPX"),
+    (".aspack", "ASPack"),
+    (".adata", "ASPack"),
+    (".mpress", "MPRESS"),
+    (".petite", "Petite"),
+    (".securom", "SecuROM"),
+    (".obsidium", "Obsidium"),
+    (".protect", "Commercial Protector"),
+    (".denuvo", "Denuvo"),
+)
+
+_STANDARD_LARGE_SECTIONS = frozenset(
+    {
+        ".text", ".rdata", ".data", ".rsrc", ".reloc", ".pdata",
+        ".tls", ".idata", ".edata", ".bss", ".didat", "code", "data", "rdata",
+    }
+)
+
+
+def detect_anticheat(game_dir: str) -> List[Dict[str, str]]:
+    """Scan a game install directory (depth <= 2) for known anti-cheat runtimes."""
+    if not game_dir or not os.path.isdir(game_dir):
+        return []
+
+    root = os.path.abspath(game_dir)
+    hits: Dict[str, str] = {}
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+
+        # Match directory names before pruning
+        kept_dirs: List[str] = []
+        for d in dirnames:
+            low = d.lower()
+            rel_item = d if rel_dir == "." else f"{rel_dir}/{d}".replace("\\", "/")
+            for ac_name, pats in _ANTICHEAT_PATTERNS:
+                if ac_name not in hits and any(p in low for p in pats):
+                    hits[ac_name] = rel_item
+            if depth < 2 and low not in _SKIP_AC_DIRS:
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in filenames:
+            low = fn.lower()
+            if not low.endswith((".exe", ".dll", ".sys", ".des", ".xem", ".bin")):
+                continue
+            rel_item = fn if rel_dir == "." else f"{rel_dir}/{fn}".replace("\\", "/")
+            for ac_name, pats in _ANTICHEAT_PATTERNS:
+                if ac_name not in hits and any(p in low for p in pats):
+                    hits[ac_name] = rel_item
+
+    return [
+        {
+            "level": "high",
+            "code": "anticheat",
+            "message": f"Anti-cheat runtime detected: {name} ({rel_path})",
+        }
+        for name, rel_path in sorted(hits.items())
+    ]
+
+
+def _shannon_entropy(sample: bytes) -> float:
+    n = len(sample)
+    if n == 0:
+        return 0.0
+    ent = 0.0
+    for b in range(256):
+        c = sample.count(b)
+        if c:
+            p = c / n
+            ent -= p * math.log2(p)
+    return ent
+
+
+def _sample_section_bytes(
+    f,
+    raw_offset: int,
+    raw_size: int,
+    file_size: int,
+    max_sample: int = 2 * 1024 * 1024,
+) -> bytes:
+    if raw_offset < 0 or raw_size <= 0 or raw_offset >= file_size:
+        return b""
+    avail = min(raw_size, file_size - raw_offset)
+    if avail <= max_sample:
+        f.seek(raw_offset)
+        return f.read(avail)
+
+    # Evenly sample 8 slices across the section for constant-time entropy checks
+    slices = 8
+    chunk_sz = max_sample // slices
+    step = (avail - chunk_sz) // (slices - 1)
+    parts: List[bytes] = []
+    for i in range(slices):
+        f.seek(raw_offset + i * step)
+        parts.append(f.read(chunk_sz))
+    return b"".join(parts)
+
+
+def _read_sections_from_file(f, file_size: int) -> List[Section]:
+    """Read only PE section headers from an open binary file handle."""
+    dos = f.read(0x40)
+    if len(dos) < 0x40 or dos[:2] != b"MZ":
+        return []
+    e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
+    if e_lfanew + 24 > file_size:
+        return []
+    f.seek(e_lfanew)
+    hdr = f.read(24)
+    if len(hdr) < 24 or hdr[:4] != b"PE\x00\x00":
+        return []
+    _, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", hdr, 4)
+    sec_off = e_lfanew + 24 + opt_size
+    if sec_off + num_sections * 40 > file_size:
+        return []
+    f.seek(sec_off)
+    raw_secs = f.read(num_sections * 40)
+
+    sections: List[Section] = []
+    for i in range(num_sections):
+        raw_name, vsize, rva, raw_size, raw_ptr, _, _, _, _, chars = struct.unpack_from(
+            "<8sIIIIIIHHI", raw_secs, i * 40
+        )
+        name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        sections.append(Section(name, rva, vsize, raw_ptr, raw_size, chars))
+    return sections
+
+
+def scan_pe_protection(
+    path: str,
+    stats: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, str]]:
+    """Fast heuristic check for packers, DRM/anti-tamper, and high-entropy code sections.
+
+    Intentionally avoids flagging RTTI==0 alone (normal for UE shipping, IL2CPP, and /GR- builds).
+    """
+    if not path or not os.path.isfile(path):
+        return []
+
+    findings: List[Dict[str, str]] = []
+    total_exec_raw = 0
+
+    try:
+        file_size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            sections = _read_sections_from_file(f, file_size)
+            if not sections:
+                return []
+
+            for s in sections:
+                low = s.name.strip().lower()
+                span = max(s.vsize, s.raw_size)
+                if s.is_exec:
+                    total_exec_raw += s.raw_size
+
+                if low == ".bind":
+                    findings.append(
+                        {
+                            "level": "medium",
+                            "code": "packer_section",
+                            "message": f"SteamStub section '{s.name}' detected (light DRM wrapper; runtime dump may be needed if stubbed)",
+                        }
+                    )
+                else:
+                    for prefix, label in _HIGH_PACKER_SECTIONS:
+                        if low.startswith(prefix):
+                            findings.append(
+                                {
+                                    "level": "high",
+                                    "code": "packer_section",
+                                    "message": f"Known protector/packer section '{s.name}' ({label}, {span / (1024*1024):.1f} MB)",
+                                }
+                            )
+                            break
+
+                if s.is_exec and s.is_write and span >= 4096:
+                    findings.append(
+                        {
+                            "level": "high",
+                            "code": "rwx_section",
+                            "message": f"Writable+Executable (RWX) section '{s.name}' ({span / (1024*1024):.1f} MB) — strong packer/self-modifying code indicator",
+                        }
+                    )
+
+                if s.is_exec and s.raw_size >= 64 * 1024:
+                    ent = _shannon_entropy(_sample_section_bytes(f, s.raw_offset, s.raw_size, file_size))
+                    if ent >= 7.20:
+                        findings.append(
+                            {
+                                "level": "high",
+                                "code": "high_entropy_exec",
+                                "message": f"Executable section '{s.name}' has high entropy ({ent:.2f}/8.00, {s.raw_size / (1024*1024):.1f} MB) — likely encrypted/packed",
+                            }
+                        )
+                elif s.raw_size >= 16 * 1024 * 1024 and low not in _STANDARD_LARGE_SECTIONS:
+                    ent = _shannon_entropy(_sample_section_bytes(f, s.raw_offset, s.raw_size, file_size))
+                    if ent >= 7.50:
+                        findings.append(
+                            {
+                                "level": "high",
+                                "code": "large_high_entropy_section",
+                                "message": f"Large non-standard section '{s.name}' ({s.raw_size / (1024*1024):.1f} MB, entropy {ent:.2f}/8.00) — possible DRM/VM protection payload",
+                            }
+                        )
+    except OSError:
+        return []
+
+    if stats and total_exec_raw >= 10 * 1024 * 1024:
+        fn_cnt = stats.get("functions", 0)
+        xref_cnt = stats.get("xrefs", 0)
+        str_cnt = stats.get("strings", 0)
+        if fn_cnt < 200 or xref_cnt < 500 or str_cnt < 200:
+            findings.append(
+                {
+                    "level": "medium",
+                    "code": "low_index_density",
+                    "message": (
+                        f"Large executable code ({total_exec_raw / (1024*1024):.1f} MB) but very sparse static index "
+                        f"(functions={fn_cnt}, strings={str_cnt}, xrefs={xref_cnt}) — binary may be packed or heavily obfuscated"
+                    ),
+                }
+            )
+
+    return findings

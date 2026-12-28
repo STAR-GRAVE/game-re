@@ -8,8 +8,9 @@ Built in the open **Agent Skills** format (`SKILL.md` + `scripts/` + `references
 
 ## What It Provides
 
-- **Structured RE Workflow (`SKILL.md`)**: Four-source parallel discovery, mandatory 4-point closure gate (inheritance, state machine/lifecycle, callers/callees, threading), RE contract template, Probe-First verification, and per-game `re-kb/` knowledge compounding.
-- **Fast x64 PE Static Indexer (`scripts/pe_engine.py`)**: Indexes `.pdata` functions, MSVC RTTI inheritance hierarchies & multiple-inheritance subobject offsets, vtables, strings, String/VTable Xrefs, and direct Call Graph into local SQLite in seconds.
+- **Structured RE Workflow (`SKILL.md`)**: Four-source parallel discovery, mandatory 4-point closure gate (interface/ABI, state machine/lifecycle, callers/callees, threading), RE contract template, Probe-First verification, and `re-kb/` knowledge compounding—across both native C++ and reflection/script-layer modding.
+- **Anti-Cheat & Protection Guardrails**: Automatically detects anti-cheat runtimes (EAC, BattlEye, Vanguard, ACE, etc.) and PE packer/DRM indicators (protector sections, RWX, high-entropy code) during `init`, `status`, and `index`.
+- **Optional x64 PE Static Indexer (`scripts/pe_engine.py`)**: Indexes `.pdata` functions, MSVC RTTI hierarchies & subobject offsets, vtables, strings, xrefs, and Call Graph into SQLite in seconds—or pass `--mode adapter-only` (`--no-pe`) for Unity Mono, protected games (via Dumper-7/REFramework/NativeDB exports), or asset-only mods.
 - **Disassembly & Audit Tools (`scripts/disasm_tools.py`)**: Annotated x64 disassembly, `[this + offset]` state-machine field auditing, and verified unique AOB signature generation.
 - **Pluggable Workspace Adapters**: Core stays 100% engine-agnostic; per-game/engine adapters live in `<workspace>/.re-adapters/` (or gitignored `local_adapters/`) and auto-register indexing hooks and CLI commands per `references/adapter-spec.md`.
 - **Optional Ghidra Bridge (`scripts/ghidra_bridge.py`)**: Cached headless C pseudocode decompilation when Ghidra is installed.

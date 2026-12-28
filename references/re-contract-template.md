@@ -6,23 +6,25 @@ Fill this out at the end of **Phase 3 (Closure Audit)** and present it to the us
 
 ## 1. Feature Goal & Scope
 - **Target Feature**: `<concise description>`
-- **Game / Binary Version**: `<game & binary hash/version>`
-- **Subsystems Touched**: `<C++ classes, UI/SWF, Data/XML>`
+- **Game / Version / Backend**: `<game & version>` | `<PE + Ghidra | Adapter-Only (UE4SS / REFramework / ScriptHook / Mono / Assets)>`
+- **Subsystems Touched**: `<C++ classes / UObjects / TDB types / Native APIs / UI / Scripts / Data>`
 
 ## 2. Target Interfaces, Calls & Hooks
 
-| Symbol / Role | Binary | RVA | Stable ID / AOB | Signature & Calling Conv | Purpose (Hook / Read-Only Call) | Status |
+*(For Native PE backend fill `Binary / RVA / Stable ID or AOB / Calling Conv`; for Adapter-Only backend fill `Module or Framework / Target Path or Native Hash / Signature`.)*
+
+| Symbol / Role | Binary / Framework | RVA / Hash / Path | Stable ID / AOB / Mapping | Signature & Calling Conv | Purpose (Hook / Read-Only Call / Asset) | Status |
 |---|---|---|---|---|---|---|
 | `C_Foo::Start` | `Game.dll` | `0x...` | `Symbol ID / 48 89 5C ...` | `bool(__fastcall*)(void*, int)` | Entry hook / Read-only call | `[VERIFIED]` |
 
-## 3. Class Layout & Multiple Inheritance
-- Primary class: `C_Foo` (vtable `0x...`)
-- Secondary interfaces: `I_Bar` at `C_Foo + 0x??` (vtable `0x...`)
-- Key fields (from `game_re.py fields` + disassembly):
+## 3. Data Layout, Inheritance & Key State
+- Primary class / type / script owner: `C_Foo` (vtable `0x...` or reflection/script type)
+- Secondary interfaces / base classes (if applicable): `I_Bar` at `C_Foo + 0x??`
+- Key fields / state properties (from `game_re.py fields` + disassembly, or reflection/decompiled script trace):
 
-| Base | Offset | Type | Meaning | Readers / Writers | Status |
+| Base / Owner | Offset / Property | Type | Meaning | Readers / Writers | Status |
 |---|---|---|---|---|---|
-| `C_Foo` | `+0x48` | `int32_t` | `m_state` (`0=Idle, 1=Dialog, 2=Active, 3=Sync`) | `Start`, `Update`, `Stop`, `PostSync` | `[VERIFIED]` |
+| `C_Foo` | `+0x48` / `m_state` | `int32_t` | `0=Idle, 1=Dialog, 2=Active, 3=Sync` | `Start`, `Update`, `Stop`, `PostSync` | `[VERIFIED]` |
 
 ## 4. State Machine & 5-Path Lifecycle Closure
 

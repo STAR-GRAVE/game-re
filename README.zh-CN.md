@@ -8,8 +8,9 @@
 
 ## 核心能力
 
-- **结构化逆向工作流（`SKILL.md`）**：四源并行检索、写代码前强制四点闭合审计（继承与多继承偏移、状态机与五路径生命周期、调用方/被调用方边界、线程安全）、逆向契约模板、Probe-First 运行时探针验证，以及按游戏沉淀的 `re-kb/` 知识库。
-- **高速 x64 PE 静态索引器（`scripts/pe_engine.py`）**：数秒内将 `.pdata` 函数边界（自动合并 `UNW_FLAG_CHAININFO` 拆分块）、MSVC RTTI 继承树与多继承子对象偏移、虚表（vtable）、字符串、字符串/虚表交叉引用（Xrefs）与直接调用图（Call Graph）写入本地 SQLite。
+- **结构化逆向工作流（`SKILL.md`）**：四源并行检索、写代码前强制四点闭合审计（接口与 ABI、状态机与五路径生命周期、调用方/被调用方边界、线程安全）、逆向契约模板、Probe-First 探针验证与 `re-kb/` 知识沉淀，同时适配原生 C++ 与反射/脚本底座 Mod。
+- **反作弊与加壳/保护护栏**：`init` / `status` / `index` 自动检测反作弊运行时（EAC、BattlEye、Vanguard、ACE 等）与 PE 保护特征（加壳段名、RWX 段、高熵代码段等）。
+- **可选 x64 PE 静态索引器（`scripts/pe_engine.py`）**：数秒内将 `.pdata`、MSVC RTTI 继承树与子对象偏移、虚表、字符串、Xrefs 与调用图写入 SQLite；也支持 `--mode adapter-only`（`--no-pe`）跳过磁盘 PE/Ghidra，直接索引 Unity Mono、带保护游戏的运行期导出产物（Dumper-7 / REFramework TDB / NativeDB）或纯资产包。
 - **反汇编与审计工具（`scripts/disasm_tools.py`）**：带符号/字符串/虚表注释的 x64 反汇编、`[this + offset]` 状态机字段读写审计，以及按指令边界对齐的唯一 AOB 特征码生成。
 - **可插拔工作区适配器（Adapters）**：核心仓库保持 100% 引擎无关；针对特定游戏/引擎的适配器放在 `<workspace>/.re-adapters/`（或被 `.gitignore` 忽略的 `local_adapters/`），按 [references/adapter-spec.md](./references/adapter-spec.md) 自动挂载索引钩子与 CLI 子命令。
 - **可选 Ghidra 反编译桥接（`scripts/ghidra_bridge.py`）**：本机安装 Ghidra 后，可按需无头反编译目标函数为 C 伪代码并缓存结果。

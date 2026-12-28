@@ -44,7 +44,8 @@ def register_cli(subparsers, ctx) -> None:
     Exact `ctx` helper signatures:
       ctx.skill_root: str
       ctx.find_profile(explicit: Optional[str] = None) -> Tuple[str, Dict[str, Any]]  # (workspace, profile)
-      ctx.select_binary(profile: Dict[str, Any], workspace: str, bin_key: Optional[str] = None) -> Tuple[str, str]  # (key, abs_path)
+      ctx.get_analysis_mode(profile: Dict[str, Any]) -> str                         # "pe" or "adapter-only"
+      ctx.select_binary(profile: Dict[str, Any], workspace: str, bin_key: Optional[str] = None, required: bool = False) -> Tuple[str, str]  # (db_key, abs_path_or_empty)
       ctx.get_cache_dir(profile: Dict[str, Any], workspace: str) -> str
       ctx.get_db_path(cache_dir: str, bin_key: str) -> str
       ctx.open_db(db_path: str) -> sqlite3.Connection
@@ -59,6 +60,7 @@ def register_cli(subparsers, ctx) -> None:
 ## 2. SQLite Integration Rules
 
 The core PE indexer creates only pure PE tables (`meta`, `sections`, `functions`, `function_chunks`, `rtti_classes`, `rtti_bases`, `vtables`, `vtable_entries`, `strings`, `xrefs`).
+In **`"mode": "adapter-only"` (`--mode adapter-only` / `--no-pe`)**, core `game_re.py index` skips the PE scan and initializes the same empty schema (including `meta`), then invokes every matching adapter's `on_index` identically—so adapters can target runtime-dumped reflection JSON/SDKs, decompiled scripts, or archives even on protected/Denuvo/Mono games.
 Each adapter is responsible for creating its own tables (`CREATE TABLE IF NOT EXISTS ...`) during `on_index`. To automatically enrich core commands (`disasm`, `func`, `callers`, `callees`, `fields`):
 
 | Data Kind | Table Convention | Effect |

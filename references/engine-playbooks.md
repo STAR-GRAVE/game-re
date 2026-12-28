@@ -62,9 +62,20 @@ Use this guide in **Phase 1** to choose the right discovery layers and workspace
 
 ---
 
-## 5. Bare MSVC x64 C++ / Proprietary Engines
+## 5. Protected / Denuvo / Anti-Tamper Games (`mode: "adapter-only"`)
 
-- **Detection**: No community SDK or reflection dump available.
+When `game_re.py status` reports heavy packing/DRM (e.g., Denuvo, VMProtect, Themida, Arxan/Digital.ai), **do not waste time running static PE indexing or Ghidra on the encrypted/obfuscated disk binary**, and never attempt to unpack or bypass DRM. Instead, initialize with `--mode adapter-only` (or `--no-pe`) and index **offline artifacts exported by established community runtime frameworks**:
+
+- **Protected UE4 / UE5 (Denuvo)**: Dump SDK headers / `UClass` / `UFunction` tables at runtime using **Dumper-7** or **UE4SS**, point `sdk_dirs` to the dump, and index Blueprints/assets (`FModel`) via `.re-adapters/`.
+- **RE Engine (Denuvo + Capcom titles)**: Use **REFramework** to dump the runtime TDB reflection metadata (`il2cpp_dump.json` / TDB JSON), then index TDB types/methods and `.pak` assets via `.re-adapters/`.
+- **RAGE / Big-Studio Script Ecosystems (e.g., RDR2 / GTA V with Arxan)**: Skip `RDR2.exe` PE analysis; build `.re-adapters/` to index **ScriptHook NativeDB** headers, decompiled vanilla `.ysc` scripts, and **LML** `.meta`/`.xml` data files.
+- **Keep Phase 3–6 intact**: Closure audits (5-path lifecycle, vanilla script caller conventions, thread/fiber safety), RE Contract sign-off, Probe-First logging, and `re-kb/` compounding apply identically.
+
+---
+
+## 6. Bare MSVC x64 C++ / Proprietary Engines (Unpacked)
+
+- **Detection**: Unpacked native x64 binary with no community SDK or reflection dump available.
 - **Workflow**:
   - Run `game_re.py init --game-dir "<GameDir>" --index` for instant RTTI hierarchy, vtables, strings, xrefs, call graph, and field audits.
   - Use `game_re.py aob <rva>` to generate version-resilient AOB patterns.
@@ -78,6 +89,7 @@ Use this guide in **Phase 1** to choose the right discovery layers and workspace
 {
   "game": "MyGame",
   "engine": "native-cpp",
+  "mode": "pe",
   "game_dir": "D:/Games/MyGame",
   "cache_dir": "re-cache",
   "kb_dir": "re-kb",
@@ -93,4 +105,4 @@ Use this guide in **Phase 1** to choose the right discovery layers and workspace
   }
 }
 ```
-*(Workspace adapters in `.re-adapters/` may read additional keys such as `address_library`, `pak_dirs`, etc.)*
+*(Set `"mode": "adapter-only"`—or initialize with `--mode adapter-only` / `--no-pe`—for Unity Mono, protected/Denuvo/Arxan games, or pure reflection/script/asset workspaces. Workspace adapters in `.re-adapters/` may read additional keys such as `address_library`, `pak_dirs`, etc.)*
