@@ -1,6 +1,6 @@
 # Engine-Specific Reverse Engineering Playbooks
 
-Use this guide in **Phase 1** to choose the right discovery layers and workspace `.re-adapters/` for any PC game engine.
+Use this guide during **Part A (Workspace Initialization)** to choose the right discovery layers and workspace `.re-adapters/` for any PC game engine.
 
 ---
 
@@ -42,7 +42,7 @@ Use this guide in **Phase 1** to choose the right discovery layers and workspace
 - **Detection**: `<Game>_Data/Managed/Assembly-CSharp.dll` exists.
 - **Workflow**:
   - Skip x64 binary RE for managed game logic; decompile `Assembly-CSharp.dll` with `ilspycmd` (and mod via BepInEx + Harmony).
-  - Still apply **Phase 3 Closure Checks** (state machines, all callers, scene unload) and `re-kb/` documentation.
+  - Still apply **Step 2 Closure Checks** (state machines, all callers, scene unload) and `re-kb/` documentation.
 
 ### 3b. Unity IL2CPP
 - **Detection**: `GameAssembly.dll` + `<Game>_Data/il2cpp_data/Metadata/global-metadata.dat`.
@@ -69,7 +69,7 @@ When `game_re.py status` reports heavy packing/DRM (e.g., Denuvo, VMProtect, The
 - **Protected UE4 / UE5 (Denuvo)**: Dump SDK headers / `UClass` / `UFunction` tables at runtime using **Dumper-7** or **UE4SS**, point `sdk_dirs` to the dump, and index Blueprints/assets (`FModel`) via `.re-adapters/`.
 - **RE Engine (Denuvo + Capcom titles)**: Use **REFramework** to dump the runtime TDB reflection metadata (`il2cpp_dump.json` / TDB JSON), then index TDB types/methods and `.pak` assets via `.re-adapters/`.
 - **RAGE / Big-Studio Script Ecosystems (e.g., RDR2 / GTA V with Arxan)**: Skip `RDR2.exe` PE analysis; build `.re-adapters/` to index **ScriptHook NativeDB** headers, decompiled vanilla `.ysc` scripts, and **LML** `.meta`/`.xml` data files.
-- **Keep Phase 3–6 intact**: Closure audits (5-path lifecycle, vanilla script caller conventions, thread/fiber safety), RE Contract sign-off, Probe-First logging, and `re-kb/` compounding apply identically.
+- **Keep Part B workflow principles intact**: Closure audits (5-path lifecycle, vanilla script caller conventions, thread/fiber safety), RE Contracts for new features/hooks, Probe-First logging, and `re-kb/` compounding apply identically.
 
 ---
 

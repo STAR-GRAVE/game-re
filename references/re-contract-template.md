@@ -1,6 +1,6 @@
 # Reverse Engineering Contract Template
 
-Fill this out at the end of **Phase 3 (Closure Audit)** and present it to the user in **Phase 4 (HARD STOP)** before writing mod business logic.
+Use this template at the end of **Step 2 (Closure Audit)** to align with the user in **Step 3 (RE Contract)** before implementing new features, hooks, or risky engine-level changes.
 
 ---
 

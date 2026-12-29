@@ -261,6 +261,28 @@ def _build_ghidra_env(
     return env
 
 
+def _run_ghidra(
+    cmd: List[str],
+    env: Dict[str, str],
+    headless_bin: str,
+    capture_output: bool = False,
+) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=capture_output,
+            text=capture_output,
+        )
+    except PermissionError as exc:
+        raise RuntimeError(
+            f"Permission denied launching Ghidra ({headless_bin}): {exc}\n"
+            "If running inside a restricted terminal sandbox, retry outside the sandbox "
+            "or grant execute access to the Ghidra and JDK directories."
+        ) from exc
+
+
 def init_ghidra_project(
     headless_bin: str,
     binary_path: str,
@@ -289,7 +311,7 @@ def init_ghidra_project(
     print(f"[ghidra] JAVA_HOME: {env['JAVA_HOME']}")
     print(f"[ghidra] MAXMEM   : {env['GHIDRA_HEADLESS_MAXMEM']}")
     print(f"[ghidra] Running  : {' '.join(cmd)}")
-    proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL)
+    proc = _run_ghidra(cmd, env, headless_bin)
     return proc.returncode
 
 
@@ -337,7 +359,7 @@ def decompile_rvas(
             dec_dir,
             *(f"0x{r:X}" for r in missing),
         ]
-        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        proc = _run_ghidra(cmd, env, headless_bin, capture_output=True)
         if proc.returncode != 0:
             err_out = (proc.stderr.strip() or proc.stdout.strip())[-1500:]
             raise RuntimeError(f"Ghidra decompile failed (exit {proc.returncode}):\n{err_out}")

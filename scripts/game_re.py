@@ -115,6 +115,102 @@ def open_db(db_path: str) -> sqlite3.Connection:
     return sqlite3.connect(db_path)
 
 
+def _read_db_meta(
+    db_path: str,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Dict[str, str]:
+    if conn is not None:
+        return dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    c = sqlite3.connect(db_path)
+    try:
+        return dict(c.execute("SELECT key, value FROM meta").fetchall())
+    finally:
+        c.close()
+
+
+def _is_same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _set_index_complete(db_path: str, value: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('index_complete', ?)",
+            (value,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _check_db_health(
+    db_path: str,
+    prof: Dict[str, Any],
+    bin_path: str,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Tuple[List[str], bool]:
+    """Lightweight (<1ms) health & staleness check on the SQLite index.
+    Returns (warnings, is_corrupted).
+    """
+    warnings: List[str] = []
+    if not os.path.isfile(db_path):
+        return warnings, False
+
+    try:
+        meta = _read_db_meta(db_path, conn=conn)
+    except sqlite3.Error as exc:
+        warnings.append(
+            f"Index DB appears corrupted or unreadable ({exc}). "
+            "Suggest re-running `game_re.py index --force`."
+        )
+        return warnings, True
+
+    if meta.get("index_complete") == "0" or (
+        "index_complete" not in meta and not meta.get("built_at")
+    ):
+        warnings.append(
+            "Prior indexing appears incomplete or interrupted. "
+            "Suggest re-running `game_re.py index`."
+        )
+
+    prof_mode = get_analysis_mode(prof)
+    db_mode = meta.get("mode", "")
+    if db_mode and db_mode != prof_mode:
+        warnings.append(
+            f"Workspace mode changed (index={db_mode}, re-profile.json={prof_mode}). "
+            "Suggest re-running `game_re.py index --force`."
+        )
+
+    if prof_mode == "pe" and bin_path:
+        if not os.path.isfile(bin_path):
+            warnings.append(
+                f"Configured PE binary is missing on disk: {bin_path}. "
+                "Verify re-profile.json or re-run Part A setup."
+            )
+        else:
+            stored_path = meta.get("binary_path", "")
+            if stored_path and not _is_same_path(stored_path, bin_path):
+                warnings.append(
+                    f"Target binary path changed since index was built ({stored_path} -> {bin_path}). "
+                    "Suggest re-running `game_re.py index --force`."
+                )
+            else:
+                try:
+                    st = os.stat(bin_path)
+                    if (meta.get("file_size") and meta.get("file_size") != str(st.st_size)) or (
+                        meta.get("mtime") and meta.get("mtime") != str(int(st.st_mtime))
+                    ):
+                        warnings.append(
+                            "Target binary changed on disk since index was built (game patch/update?). "
+                            "Index and cached decompilations may be stale; suggest re-running `game_re.py index --force`."
+                        )
+                except OSError:
+                    pass
+
+    return warnings, False
+
+
 @contextmanager
 def _open_session(
     args: argparse.Namespace,
@@ -124,8 +220,14 @@ def _open_session(
     bin_key, bin_path = select_binary(prof, ws, args.binary, required=require_binary)
     if require_binary and not os.path.isfile(bin_path):
         raise FileNotFoundError(f"Configured PE binary not found on disk: {bin_path}")
-    conn = open_db(get_db_path(get_cache_dir(prof, ws), bin_key))
+    db_path = get_db_path(get_cache_dir(prof, ws), bin_key)
+    conn = open_db(db_path)
     try:
+        health_warnings, is_corrupted = _check_db_health(db_path, prof, bin_path, conn=conn)
+        if is_corrupted:
+            raise RuntimeError(f"[STALE / SETUP WARNING] {health_warnings[0]}")
+        for msg in health_warnings:
+            print(f"[STALE / SETUP WARNING] {msg}", file=sys.stderr)
         yield ws, prof, bin_key, bin_path, conn
     finally:
         conn.close()
@@ -417,26 +519,26 @@ def _print_tool_guardrails(
 
     if pe_enabled and (has_high_ac or has_high_packer):
         print(
-            "[ACTION REQUIRED] Anti-cheat or heavy packing/DRM detected. Per Phase 1.3, "
+            "[ACTION REQUIRED] Anti-cheat or heavy packing/DRM detected. Per Part A.2, "
             'warn the user immediately — confirm whether to switch to `mode: "adapter-only"` '
             "(`--mode adapter-only`), target an offline mode, or stop. Never bypass DRM or anti-cheat."
         )
     elif has_high_ac:
         print(
-            "[ACTION REQUIRED] Anti-cheat runtime detected. Per Phase 1.3, warn the user "
+            "[ACTION REQUIRED] Anti-cheat runtime detected. Per Part A.2, warn the user "
             "and confirm offline/anti-cheat-disabled mode or asset-only modding before proceeding."
         )
 
     if pe_enabled and not has_high_packer and eng in _NATIVE_GHIDRA_ENGINES:
         if not has_ghidra:
             print(
-                "[ACTION REQUIRED] Ghidra is not installed. Per Phase 1.4, "
-                "pause and ask the user whether to install Ghidra before falling back to Capstone-only."
+                "[SETUP NOTICE] Ghidra is not installed. Per Part A.3, during initial workspace setup "
+                "inform the user of its benefits and install command (references/tools-setup.md) before falling back to Capstone-only."
             )
         elif ghidra_proj_ready is False:
             print(
-                "[ACTION REQUIRED] Ghidra project is NOT initialized for this binary. Per Phase 1.4, "
-                "pause and ask the user (1: background init + continue, 2: wait for init, 3: skip init for now, 4: other)."
+                "[SETUP NOTICE] Ghidra project is NOT initialized for this binary. Per Part A.3, "
+                "ask the user whether to run ghidra-init in the background, wait for it, or skip it for now (do not auto-launch)."
             )
 
     if has_adapters is False and (not pe_enabled or eng in _ADAPTER_SUGGEST_ENGINES):
@@ -585,41 +687,50 @@ def cmd_status(args: argparse.Namespace) -> None:
         print("Ghidra    : skipped (mode=adapter-only)")
 
     counts: Optional[Dict[str, int]] = None
+    health_warnings: List[str] = []
     if os.path.isfile(db_path):
         conn = sqlite3.connect(db_path)
         try:
-            all_tables = conn.execute(
-                "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            ).fetchall()
-            vtab_names = {
-                name for name, sql in all_tables
-                if sql and sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE")
-            }
-            shadow_tables = {
-                f"{vt}_{suffix}"
-                for vt in vtab_names
-                for suffix in ("data", "idx", "content", "docsize", "config", "segments", "segdir", "stat")
-            }
-            skip_tables = {"meta", "sections", "rtti_bases", "vtable_entries", "function_chunks"} | shadow_tables
-            counts = {}
-            for tbl, _ in all_tables:
-                if tbl in skip_tables:
-                    continue
-                try:
-                    counts[tbl] = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
-                except sqlite3.Error:
-                    continue
+            health_warnings, is_corrupted = _check_db_health(db_path, prof, bin_path, conn=conn)
+            if is_corrupted:
+                print(f"Index DB  : {db_path} (CORRUPTED)")
+            else:
+                all_tables = conn.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+                vtab_names = {
+                    name for name, sql in all_tables
+                    if sql and sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE")
+                }
+                shadow_tables = {
+                    f"{vt}_{suffix}"
+                    for vt in vtab_names
+                    for suffix in ("data", "idx", "content", "docsize", "config", "segments", "segdir", "stat")
+                }
+                skip_tables = {"meta", "sections", "rtti_bases", "vtable_entries", "function_chunks"} | shadow_tables
+                counts = {}
+                for tbl, _ in all_tables:
+                    if tbl in skip_tables:
+                        continue
+                    try:
+                        counts[tbl] = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+                    except sqlite3.Error:
+                        continue
         finally:
             conn.close()
-        print(f"Index DB  : {db_path} ({os.path.getsize(db_path) / (1024*1024):.1f} MB)")
-        shown_counts = (
-            counts
-            if pe_enabled
-            else {k: v for k, v in counts.items() if v > 0 or k not in ("functions", "rtti_classes", "strings", "vtables", "xrefs")}
-        )
-        print("Stats     : " + (", ".join(f"{k}={v:,}" for k, v in shown_counts.items()) or "empty"))
+        if counts is not None:
+            print(f"Index DB  : {db_path} ({os.path.getsize(db_path) / (1024*1024):.1f} MB)")
+            shown_counts = (
+                counts
+                if pe_enabled
+                else {k: v for k, v in counts.items() if v > 0 or k not in ("functions", "rtti_classes", "strings", "vtables", "xrefs")}
+            )
+            print("Stats     : " + (", ".join(f"{k}={v:,}" for k, v in shown_counts.items()) or "empty"))
     else:
         print("Index DB  : NOT BUILT (run `game_re.py index`)")
+
+    for msg in health_warnings:
+        print(f"[STALE / SETUP WARNING] {msg}")
 
     prot_warnings = _collect_protection_warnings(
         prof,
@@ -652,16 +763,22 @@ def cmd_index(args: argparse.Namespace) -> None:
             )
         need_pe = args.force or not os.path.isfile(db_path)
         if not need_pe:
-            conn = sqlite3.connect(db_path)
             try:
-                m = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-            finally:
-                conn.close()
-            if (
-                m.get("mode") != "pe"
-                or m.get("binary_path") != bin_path
-                or m.get("file_size") != str(os.path.getsize(bin_path))
-            ):
+                m = _read_db_meta(db_path)
+                st = os.stat(bin_path)
+                pe_done = m.get("pe_complete") == "1" or (
+                    "pe_complete" not in m and bool(m.get("built_at"))
+                )
+                if (
+                    m.get("mode") != "pe"
+                    or not m.get("binary_path")
+                    or not _is_same_path(m["binary_path"], bin_path)
+                    or m.get("file_size") != str(st.st_size)
+                    or m.get("mtime") != str(int(st.st_mtime))
+                    or not pe_done
+                ):
+                    need_pe = True
+            except sqlite3.Error:
                 need_pe = True
 
         if need_pe:
@@ -671,13 +788,22 @@ def cmd_index(args: argparse.Namespace) -> None:
 
         _print_protection_warnings(_collect_protection_warnings(prof, bin_path, stats=pe_stats))
     else:
-        if args.force or not os.path.isfile(db_path):
-            init_empty_db(db_path, binary_path=bin_path, force=args.force)
+        need_empty_init = args.force or not os.path.isfile(db_path)
+        if not need_empty_init:
+            try:
+                m = _read_db_meta(db_path)
+                if not args.no_pe and m.get("mode") != "adapter-only":
+                    need_empty_init = True
+            except sqlite3.Error:
+                need_empty_init = True
+        if need_empty_init:
+            init_empty_db(db_path, binary_path=bin_path, force=True)
             print(f"[index] Initialized adapter-only DB (PE scan skipped): {db_path}")
         else:
             print(f"[index] Skipping PE binary scan (adapter-only mode): {db_path}")
 
     skip_set = {s.strip().lower() for s in (args.skip or "").split(",") if s.strip()}
+    active_hooks = []
     for _, mod_key, _, mod, meta in discover_adapters(ws):
         name = meta.get("name", mod_key)
         if name.lower() in skip_set or mod_key.lower() in skip_set:
@@ -685,11 +811,17 @@ def cmd_index(args: argparse.Namespace) -> None:
         matcher = getattr(mod, "matches", None)
         hook = getattr(mod, "on_index", None)
         if callable(hook) and (not callable(matcher) or matcher(prof, ws)):
+            active_hooks.append(hook)
+
+    if active_hooks:
+        _set_index_complete(db_path, "0")
+        for hook in active_hooks:
             sig = inspect.signature(hook)
             kwargs: Dict[str, Any] = {"verbose": True}
             if "force" in sig.parameters:
                 kwargs["force"] = args.force or need_pe
             hook(db_path, prof, ws, bin_key, **kwargs)
+    _set_index_complete(db_path, "1")
 
 
 def cmd_class(args: argparse.Namespace) -> None:

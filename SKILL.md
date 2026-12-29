@@ -12,23 +12,16 @@ description: >-
 
 # Game Reverse Engineering (`game-re`)
 
-This skill enforces a fast, thorough, cross-game reverse engineering & mod-engineering pipeline designed to **cut exploration time** and **eliminate missed interfaces, edge branches, and rework loops**.
+This skill provides a fast, cross-game reverse engineering & mod-engineering toolkit and workflow designed to **cut exploration time** and **eliminate missed interfaces, edge branches, and rework loops**.
 
-It runs one universal workflow (Multi-Source Discovery -> 4-Point Closure Audit -> RE Contract -> Probe-First Verification -> `re-kb/`) over **two interchangeable backends**:
+It supports **two interchangeable backends**:
 
 - **`mode: "pe"`** *(default for unpacked native C++ games)*: Offline x64 PE index (`.pdata`, RTTI, vtables, strings, xrefs, call graph), Capstone disassembly/field audit, and optional Ghidra decompilation.
 - **`mode: "adapter-only"`** *(`--mode adapter-only` / `--no-pe`)*: Skips disk PE/Ghidra analysis and indexes offline artifacts exported by runtime/script frameworks (Unity Mono C#, Dumper-7/UE4SS SDK, REFramework TDB, ScriptHook NativeDB + `.ysc`, or pure assets) via `<workspace>/.re-adapters/`.
 
-## Core Rules
+## Tool Entry Point & Routing
 
-1. **No Ad-Hoc RE Scripts**: Never write throwaway inline Python/Capstone/PowerShell scripts for PE parsing, disassembly, or repeated archive/CSV/SDK scans—run `game_re.py init --index` and put format parsers in `<workspace>/.re-adapters/`.
-2. **Ask Before Skipping Tools or `ghidra-init`**: If `status` reports a missing static RE tool or an uninitialized Ghidra project (when `mode` is `"pe"` on an unpacked binary), pause and ask the user before falling back or skipping (Phase 1.4).
-3. **Hard Stop Before Coding**: Complete Phase 3 (Closure Audit) and get user sign-off on Phase 4 (RE Contract) before editing mod code—including read-only engine/Native API calls backed by a community SDK.
-
-## Tool Entry Point (Portable Across Machines)
-
-Let `<SKILL_DIR>` be the directory containing this `SKILL.md`.
-Always invoke the CLI via the skill's isolated virtual environment so it runs offline with zero workspace pollution:
+Let `<SKILL_DIR>` be the directory containing this `SKILL.md`. Always invoke the CLI via the skill's isolated virtual environment so it runs offline with zero workspace pollution:
 
 ```powershell
 # PowerShell (Windows):
@@ -36,61 +29,68 @@ $skill = "<SKILL_DIR>"
 & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" <command> [args]
 ```
 
-## Phase 1: Environment, Workspace Init & Tool Readiness
+**Before starting any task, route by workspace state:**
+1. **New machine** (no `<SKILL_DIR>\.venv\Scripts\python.exe`): run `powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\bootstrap.ps1"` once.
+2. **Uninitialized workspace** (no `re-profile.json` in workspace root): **must complete [Part A: Workspace Initialization](#part-a-workspace-initialization-one-time-required) first.**
+3. **Initialized workspace** (`re-profile.json` exists): go straight to **[Part B: RE & Modding Workflow](#part-b-re--modding-workflow-daily-use)**.
 
-Run this phase at the start of any RE or mod-design task (skip only steps already verified in the current workspace):
+---
 
-1. **Bootstrap Isolated `.venv` (New Machine Only)**:
-   - If `<SKILL_DIR>\.venv\Scripts\python.exe` does not exist, run once:
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\bootstrap.ps1"
-     ```
-2. **Initialize Workspace Profile & Static Index**:
-   - Check whether the workspace root has `re-profile.json`.
-   - If present, run `game_re.py status` to verify the binary, `re-cache/` index, active adapters, JDK, and Ghidra status.
-   - If absent, **do not ask the user to hand-write JSON**. Inspect the game directory layout yourself (top-level folders, `Bin`/`Binaries`/`*_Data` DLLs/EXEs, asset archives, scripts) to identify the engine (`unreal`, `unity-il2cpp`, `unity-mono`, `cryengine`, `creation`, `re-engine`, `rage`, `native-cpp`) and primary binary, then initialize and index in one command:
+## Core Principles
+
+1. **Prefer Indexed Tooling**: Use `game_re.py` and `<workspace>/.re-adapters/` over throwaway PE/disasm/archive parsers; promote repeated ad-hoc queries into adapters.
+2. **Scale Verification to Risk**: Run full closure & contract alignment for new features/hooks; use lightweight inline checks for small fixes or proven `re-kb/` / sibling-mod facts.
+3. **Keep Clean Boundaries**: Never unpack/bypass anti-cheat or DRM; keep game-specific logic in `<workspace>/.re-adapters/` rather than editing core `game_re.py`.
+
+---
+
+## Part A: Workspace Initialization (One-Time, Required)
+
+Run this full sequence whenever a game workspace has no `re-profile.json` yet (or when the user asks to re-initialize):
+
+1. **Auto-Detect Game Layout & Build Initial Index**:
+   - **Do not ask the user to hand-write `re-profile.json`.** Inspect the installed game directory (top-level folders, `Bin`/`Binaries`/`*_Data` DLLs/EXEs, asset archives, scripts) to identify the engine (`unreal`, `unity-il2cpp`, `unity-mono`, `cryengine`, `creation`, `re-engine`, `rage`, `native-cpp`) and primary binary, then initialize and index in one command:
      ```powershell
      # Unpacked native C++ binary (mode: "pe"):
      & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" init --game-dir "<installed-game-dir>" --engine "<engine>" --main-binary "<relative-or-abs-bin>" --index
      # Protected / Denuvo / Arxan / Unity Mono / script-layer game (mode: "adapter-only"):
      & "$skill\.venv\Scripts\python.exe" "$skill\scripts\game_re.py" init --game-dir "<installed-game-dir>" --engine "<engine>" --mode adapter-only --index
      ```
-     Then run `game_re.py status`. (See [engine-playbooks.md](./references/engine-playbooks.md) for engine-specific workflows.)
-3. **Early Anti-Cheat & Packer/DRM Check**:
-   - `init`, `status`, and `index` automatically scan for anti-cheat runtimes and PE protection indicators (protector sections, RWX, high-entropy executable/payload sections, sparse post-index density) and emit `[PROTECTION WARNING]` / `[ACTION REQUIRED]`.
+     Then run `game_re.py status`. (See [engine-playbooks.md](./references/engine-playbooks.md) for engine-specific layouts.)
+2. **Anti-Cheat & Packer/DRM Check**:
+   - `init`, `status`, and `index` automatically scan for anti-cheat runtimes and PE protection indicators (protector sections, RWX, high-entropy code/payload sections, sparse post-index density) and emit `[PROTECTION WARNING]` / `[ACTION REQUIRED]`.
    - Custom obfuscators (e.g., Arxan in RAGE) may leave partial plaintext on disk—combine automated warnings with engine knowledge and disassembly sanity checks.
-   - If anti-cheat or heavy packing/DRM is present, **warn the user immediately** before deep RE or proposing runtime hooks—confirm whether to switch to `mode: "adapter-only"` over exported reflection/script/asset artifacts, target an offline/anti-cheat-disabled mode, or stop. Never unpack or bypass DRM or anti-cheat.
-4. **Static RE Tool & `ghidra-init` Policy (HARD STOP — Ask User First)**:
-   - *(Applies only when the tool actually fits the active backend—never prompt for Ghidra on `adapter-only` or protected disk binaries.)*
-   - **Missing tool**: When the detected engine or current task would strongly benefit from an external static RE tool that is **not installed** (e.g., **Ghidra** for unpacked PGO/LTCG native binaries, **Cpp2IL / Il2CppDumper** for Unity IL2CPP, **ilspycmd** for Unity Mono, **Dumper-7 / UE4SS** for Unreal Engine, or **JPEXS `ffdec`** for Scaleform UI):
-     1. **Pause and ask the user first** — state concisely which tool is missing, what accuracy/speed gain it gives, and the shortest install command/link (see [tools-setup.md](./references/tools-setup.md)).
-     2. **Only after the user declines or asks to proceed without installing**, fall back to zero-dependency alternatives (annotated Capstone disassembly, pure-Python `.re-adapters/` parser, etc.).
-   - **Ghidra installed, but project not initialized (`[project NOT initialized]`)**: Never silently skip or auto-launch `ghidra-init` (large binaries take ~20–60 min). Pause and ask the user with these 4 preset options:
-     1. Run `ghidra-init` in the background while continuing the task
-     2. Wait for `ghidra-init` to finish before continuing
-     3. Skip `ghidra-init` for now and continue
-     4. Other
-5. **Workspace Adapter Discovery & Authoring Protocol**:
-   - The core `game-re` repo stays adapter-free. Run `game_re.py adapters` to inspect adapters in `<workspace>/.re-adapters/` (and optional gitignored `<SKILL_DIR>/local_adapters/`).
-   - If the game uses engine-specific symbols, reflection SDKs, or archives (e.g., Address Library CSV, `.pak`/`.ba2`, Scaleform `.gfx`, Unity IL2CPP `script.json`, UE5 Dumper-7):
-     1. Read [adapter-spec.md](./references/adapter-spec.md).
-     2. Create a self-contained adapter in `<workspace>/.re-adapters/<format>.py` implementing `ADAPTER_META`, `matches`, `on_index`, and/or `register_cli`.
-     3. Run `game_re.py index` to enrich SQLite (`functions.name`, `address_lib`, `pak_files`, etc.) with zero edits to core `game_re.py`.
-6. **Check Existing Knowledge Base**:
-   - Always inspect `<workspace>/re-kb/` **before** reversing anything from scratch.
+   - If anti-cheat or heavy packing/DRM is present, **warn the user immediately** before deep RE or proposing hooks—confirm whether to switch to `mode: "adapter-only"` over exported reflection/script/asset artifacts, target an offline/anti-cheat-disabled mode, or stop.
+3. **Engine Tool Onboarding & `ghidra-init` Prompt**:
+   - *(Applies only when the tool fits the active backend—skip Ghidra prompts on `adapter-only` or protected disk binaries.)*
+   - **Surface missing high-leverage tools**: Briefly inform the user about optional engine tools they may not know exist (e.g., **Ghidra** for unpacked PGO/LTCG binaries, **Cpp2IL / Il2CppDumper** for Unity IL2CPP, **ilspycmd** for Unity Mono, **Dumper-7 / UE4SS** for Unreal Engine, **JPEXS `ffdec`** for Scaleform UI), their benefit, and the shortest install command/link (see [tools-setup.md](./references/tools-setup.md)), letting them choose to install or proceed with zero-dependency fallbacks.
+   - **Ghidra installed, `[project NOT initialized]`**: Do not auto-launch `ghidra-init` (large binaries take ~20–60 min) or silently skip it—ask the user whether to run it in the background, wait for it, or skip it for now.
+4. **Initial Workspace Adapters (`.re-adapters/`)**:
+   - Run `game_re.py adapters` to inspect existing adapters in `<workspace>/.re-adapters/` (and optional gitignored `<SKILL_DIR>/local_adapters/`).
+   - If the game uses standard engine symbol/reflection/archive formats (e.g., Address Library CSV, `.pak`/`.ba2`, Unity IL2CPP `script.json`, UE5 Dumper-7), read [adapter-spec.md](./references/adapter-spec.md), add a self-contained adapter in `<workspace>/.re-adapters/<format>.py`, and run `game_re.py index`.
 
-## Phase 2: Four-Source Parallel Discovery
+---
 
-Never rely on a single layer (e.g., raw disassembly or community headers alone). Gather clues across all applicable layers in parallel:
+## Part B: RE & Modding Workflow (Daily Use)
+
+For already-initialized workspaces, skip Part A onboarding prompts and work directly through the steps below (adding new `.re-adapters/` on demand if a task introduces a new asset/UI format):
+
+> **Broken or Stale Setup Notice**: `game_re.py` checks index health on every query and prints `[STALE / SETUP WARNING]` to `stderr` if the DB is corrupted/incomplete or the binary/mode changed. On that warning, **boldly ask the user if they want to re-run `index` or Part A**, without blocking the current task.
+
+### Step 1: Check `re-kb/` & Multi-Source Discovery
+
+Always check `<workspace>/re-kb/` before reversing anything from scratch. Avoid relying on a single layer when behavior or semantics are non-obvious—cross-check across applicable layers in parallel:
 
 1. **SDK & Symbols**: Search community headers / SDK (`game_re.py sdk`) and symbol/ID adapters (if configured).
 2. **Binary Static Index**: Query SQLite (`game_re.py class`, `vtable`, `vtable-xrefs`, `str`, `func`, `callers`, `callees`, `disasm`, `decompile`).
 3. **Assets / Scripts / UI**: Search game archives, data tables, scripts, blueprints, or UI assets using workspace adapters (e.g., `pak-search`, `pak-cat`).
 4. **Prior Mods & `re-kb/`**: Reuse verified hooks, overlay/input bridges, and known engine quirks in the workspace.
 
-## Phase 3: Mandatory Closure Audit (Exit Gate Before Coding)
+### Step 2: Four-Point Closure Audit
 
-**DO NOT write feature implementation code until all 4 closure checks pass.** Most mod rework happens because one of these boundaries was left open (applies to **both** native binary backends and reflection/script backends, and to **both** hooks and read-only API calls—never trust SDK/Wiki comments blindly):
+Most mod rework happens because one of these four boundaries was left open. Run the full 4-point audit before implementing new features, hooks, or state-machine changes; for small bugfixes or defensive checks, verify just the relevant boundary (facts already proven in `re-kb/` or working sibling mods can be reused directly):
+
+> **SDK "Pseudo-`VERIFIED`" Tip**: SDK/Wiki `VERIFIED` tags often only prove the *offset/slot*, not the *semantics or truth polarity*. Before relying on an unfamiliar boolean flag, enum, or getter (including mid-fix or in subagents), check at least one real writer or native caller via `game_re.py`.
 
 1. **Interface, Inheritance & ABI Closure**
    - *PE backend*: Dump the full RTTI hierarchy, subobject offsets, and **every** vtable (primary + secondary) via `game_re.py class <pattern> --detail --exact`; confirm `this` pointer adjustment and **exact x64 calling convention / hidden `sret`** via `disasm` / `decompile`.
@@ -106,29 +106,31 @@ Never rely on a single layer (e.g., raw disassembly or community headers alone).
 4. **Threading & Timing Closure**
    - Identify whether each hook or call runs on Main/Game Thread, Script/Fiber Thread, Render/Present Thread, or Worker/Job Thread. Never invoke non-thread-safe engine/UI/Scaleform/Native APIs from the render thread—bridge via a main-thread tick queue and snapshot sharing.
 
-## Phase 4: Sign the Reverse Engineering Contract (HARD STOP)
+### Step 3: Reverse Engineering Contract (For New Features & Hooks)
 
-Before editing any mod source code:
+For new features, new hooks, or risky architectural changes (skip full contract sign-off for small localized fixes or when the user asks to go straight to implementation):
 
 1. Write a concise RE Contract in `<workspace>/re-kb/<feature>.md` following [re-contract-template.md](./references/re-contract-template.md):
    - Exact target table (`Symbol`, `RVA`, `Stable ID / AOB Pattern`, `Calling Convention & Signature`, `Purpose`, `Status`).
    - Verified struct/offset table (explicitly distinguishing **binary-verified** vs **SDK-assumed**).
    - State machine / lifecycle closure & caller/callee audit summary.
    - Explicit **`[UNVERIFIED]`** list for every runtime assumption that static analysis cannot prove 100%.
-2. **HARD STOP — Present to User for Sign-Off**:
-   - Summarize the RE Contract (highlighting verified pitfalls and any `[UNVERIFIED]` items) and **wait for the user's explicit approval** before modifying mod business logic (unless the user explicitly instructed to proceed straight to implementation without review).
+2. **Align With the User Before Coding**:
+   - Summarize the RE Contract (highlighting verified pitfalls and any `[UNVERIFIED]` items) and confirm with the user before writing feature implementation code.
 
-## Phase 5: Probe-First Verification (When `[UNVERIFIED]` Exists)
+### Step 4: Probe-First Verification (When `[UNVERIFIED]` Exists)
 
-If Phase 4 leaves critical `[UNVERIFIED]` runtime assumptions (e.g., enum runtime values, coordinate space units, callback firing order, pointer validity at hook time):
+If Step 3 leaves critical `[UNVERIFIED]` runtime assumptions (e.g., enum runtime values, coordinate space units, callback firing order, pointer validity at hook time):
 
 1. Build a **minimal logging probe** (hook/tick + logger dumping args, key struct offsets, and call order) before writing full UI/business logic.
 2. Have the user trigger the target flow once in-game and collect the log.
 3. Resolve every `[UNVERIFIED]` item in one pass, then implement the full feature cleanly.
 
-## Phase 6: Knowledge Base Compounding
+### Step 5: Knowledge Base Compounding
 
 After in-game verification succeeds, append newly verified, reusable engine facts (undocumented vtable slots, ABI quirks, struct offsets, state machines, global singletons, engine pitfalls) to `<workspace>/re-kb/<subsystem>.md`.
+
+---
 
 ## CLI Quick Reference
 

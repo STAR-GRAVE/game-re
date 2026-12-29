@@ -641,6 +641,8 @@ def build_pe_index(
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()
     cur.executescript(SCHEMA_SQL)
+    cur.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('index_complete', '0')")
+    conn.commit()
 
     cur.executemany(
         "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
@@ -728,6 +730,10 @@ def build_pe_index(
 
     cur.executemany("INSERT INTO xrefs VALUES (?, ?, ?, ?)", xrefs)
     cur.executescript(INDEXES_SQL)
+    cur.executemany(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+        [("pe_complete", "1"), ("index_complete", "1")],
+    )
     conn.commit()
     conn.close()
 
@@ -764,6 +770,7 @@ def init_empty_db(
             ("mode", "adapter-only"),
             ("image_base", "0"),
             ("built_at", str(int(time.time()))),
+            ("index_complete", "1"),
         ]
         if binary_path:
             meta_rows.append(("binary_path", os.path.abspath(binary_path)))
@@ -774,7 +781,7 @@ def init_empty_db(
 
 
 # ---------------------------------------------------------------------------
-# Lightweight Anti-Cheat & Packer/DRM Protection Heuristics (Phase 1.3)
+# Lightweight Anti-Cheat & Packer/DRM Protection Heuristics (Part A.2)
 # ---------------------------------------------------------------------------
 
 _ANTICHEAT_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (

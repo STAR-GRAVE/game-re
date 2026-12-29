@@ -8,7 +8,7 @@ Built in the open **Agent Skills** format (`SKILL.md` + `scripts/` + `references
 
 ## What It Provides
 
-- **Structured RE Workflow (`SKILL.md`)**: Four-source parallel discovery, mandatory 4-point closure gate (interface/ABI, state machine/lifecycle, callers/callees, threading), RE contract template, Probe-First verification, and `re-kb/` knowledge compounding—across both native C++ and reflection/script-layer modding.
+- **Two-Track RE Workflow (`SKILL.md`)**: One-time workspace initialization (engine/binary detection, protection scan, tool onboarding, adapters) cleanly separated from a risk-scaled daily RE workflow (multi-source discovery, 4-point closure audit, RE contract template, Probe-First verification, and `re-kb/` knowledge compounding)—across both native C++ and reflection/script-layer modding.
 - **Anti-Cheat & Protection Guardrails**: Automatically detects anti-cheat runtimes (EAC, BattlEye, Vanguard, ACE, etc.) and PE packer/DRM indicators (protector sections, RWX, high-entropy code) during `init`, `status`, and `index`.
 - **Optional x64 PE Static Indexer (`scripts/pe_engine.py`)**: Indexes `.pdata` functions, MSVC RTTI hierarchies & subobject offsets, vtables, strings, xrefs, and Call Graph into SQLite in seconds—or pass `--mode adapter-only` (`--no-pe`) for Unity Mono, protected games (via Dumper-7/REFramework/NativeDB exports), or asset-only mods.
 - **Disassembly & Audit Tools (`scripts/disasm_tools.py`)**: Annotated x64 disassembly, `[this + offset]` state-machine field auditing, and verified unique AOB signature generation.
