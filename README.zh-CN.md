@@ -8,7 +8,7 @@
 
 ## 核心能力
 
-- **双轨逆向工作流（`SKILL.md`）**：将“一次性工作区初始化”（引擎/二进制探测、保护扫描、工具引导与适配器搭建）与“日常按风险分级的逆向流程”（多源检索、四点闭合审计、逆向契约模板、Probe-First 探针验证与 `re-kb/` 知识沉淀）清晰拆分，同时适配原生 C++ 与反射/脚本底座 Mod。
+- **三段式逆向工作流（`SKILL.md`）**：将“一次性工作区初始化”（引擎/二进制探测、保护扫描、工具引导与适配器搭建）、“日常按风险分级的逆向流程”（多源检索、四点闭合审计、逆向契约模板、Probe-First 探针验证与 `re-kb/` 知识沉淀）与“按需工具链/技术栈升级复盘”清晰拆分，同时适配原生 C++ 与反射/脚本底座 Mod。
 - **反作弊与加壳/保护护栏**：`init` / `status` / `index` 自动检测反作弊运行时（EAC、BattlEye、Vanguard、ACE 等）与 PE 保护特征（加壳段名、RWX 段、高熵代码段等）。
 - **可选 x64 PE 静态索引器（`scripts/pe_engine.py`）**：数秒内将 `.pdata`、MSVC RTTI 继承树与子对象偏移、虚表、字符串、Xrefs 与调用图写入 SQLite；也支持 `--mode adapter-only`（`--no-pe`）跳过磁盘 PE/Ghidra，直接索引 Unity Mono、带保护游戏的运行期导出产物（Dumper-7 / REFramework TDB / NativeDB）或纯资产包。
 - **反汇编与审计工具（`scripts/disasm_tools.py`）**：带符号/字符串/虚表注释的 x64 反汇编、`[this + offset]` 状态机字段读写审计，以及按指令边界对齐的唯一 AOB 特征码生成。

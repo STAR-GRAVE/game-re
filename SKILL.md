@@ -7,7 +7,8 @@ description: >-
   feature that depends on game internals/assets/tables, verifying community SDK
   headers/offsets/ABIs, analyzing original game binaries, locating
   hooks/vtables/interfaces, decoding state machines, inspecting UI/Scaleform/archives,
-  or auditing completeness before implementing a mod.
+  auditing completeness before implementing a mod, or reviewing/upgrading an existing
+  game RE workspace's tools, SDKs, and adapters.
 ---
 
 # Game Reverse Engineering (`game-re`)
@@ -33,6 +34,7 @@ $skill = "<SKILL_DIR>"
 1. **New machine** (no `<SKILL_DIR>\.venv\Scripts\python.exe`): run `powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\bootstrap.ps1"` once.
 2. **Uninitialized workspace** (no `re-profile.json` in workspace root): **must complete [Part A: Workspace Initialization](#part-a-workspace-initialization-one-time-required) first.**
 3. **Initialized workspace** (`re-profile.json` exists): go straight to **[Part B: RE & Modding Workflow](#part-b-re--modding-workflow-daily-use)**.
+4. **Setup / toolchain review requested** (user asks what tools to add or how to upgrade/migrate their RE stack): run **[Part C: Toolchain & Setup Review](#part-c-toolchain--setup-review-on-demand)**.
 
 ---
 
@@ -129,6 +131,17 @@ If Step 3 leaves critical `[UNVERIFIED]` runtime assumptions (e.g., enum runtime
 ### Step 5: Knowledge Base Compounding
 
 After in-game verification succeeds, append newly verified, reusable engine facts (undocumented vtable slots, ABI quirks, struct offsets, state machines, global singletons, engine pitfalls) to `<workspace>/re-kb/<subsystem>.md`.
+
+---
+
+## Part C: Toolchain & Setup Review (On-Demand)
+
+Run this advisory review only when the user asks to check what RE tools they can add or whether their current workspace stack/adapters can be upgraded or simplified:
+
+1. **Inventory Current Stack**: Run `game_re.py status` and `game_re.py adapters`; inspect `re-profile.json`, `.re-adapters/`, `sdk_dirs`, and `re-kb/`.
+2. **Re-Surface Uninstalled / Uninitialized Tools**: Compare against [engine-playbooks.md](./references/engine-playbooks.md) and [tools-setup.md](./references/tools-setup.md) and clearly explain what optional tools are still missing or uninitialized (e.g., Ghidra / `ghidra-init`, Cpp2IL, ilspycmd, Dumper-7 / UE4SS, `ffdec`, FModel), what concrete workflow gap each solves, and the shortest setup step.
+3. **Check Ecosystem & Migration Opportunities**: Inspect local SDK/adapter age and (if web search is available) check whether the game's modding ecosystem now offers better community SDKs, Address Libraries, dumpers, or script frameworks that could replace fragile custom `.re-adapters/` workarounds or improve coverage.
+4. **Present a Prioritized Advisory List**: Group recommendations into **High-Value Additions / Upgrades**, **Optional Nice-to-Haves**, and **Already Optimal**—let the user decide what to install or migrate without making unrequested changes.
 
 ---
 
